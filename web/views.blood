@@ -1,0 +1,51 @@
+/// HTML pages from Mustache templates, compiled once at start-up.
+namespace web
+
+/// A set of named templates. Each one can include any other as a partial: `{{>header}}`.
+pub struct Views {
+    priv templates: Map<str, mustache.Template>
+    priv sources: Map<str, str>
+}
+
+/// Why a template set did not compile.
+@derive(Show)
+pub enum ViewError {
+    /// Two templates with the same name.
+    Duplicate { name: str }
+    /// A template that does not parse.
+    Parse { name: str, error: mustache.Error }
+}
+
+/// Compiles every `(name, source)` pair. A name given twice or a template that does not parse
+/// fails here, at start-up, not on the first request that needs it.
+pub fn Views.new(files: [(str, str)]) -> Views fails { ViewError } {
+    let templates: Map<str, mustache.Template> = Map.new()
+    let sources: Map<str, str> = Map.new()
+    for (name, src) in files {
+        if sources.contains(name) { fail ViewError.Duplicate { name: name.clone() } }
+        let r = try mustache.Template.parse(src)
+        match move r {
+            .Ok(t) => templates.insert(name.clone(), t),
+            .Err(error) => fail ViewError.Parse { name: name.clone(), error },
+        }
+        sources.insert(name.clone(), src.clone())
+    }
+    Views { templates, sources }
+}
+
+/// The HTML of view `name` for `data`, within `limits`.
+pub fn Views.render(v: Views, name: str, data: std.json.Value, limits: mustache.Limits = mustache.Limits {}) -> str fails { mustache.Error, std.NotFound } {
+    let .Some(t) = v.templates.lookup(name) else { fail std.NotFound {} }
+    t.render_limited(data, v.sources, limits)?
+}
+
+/// View `name` for `data` as an HTML answer with `status` and the `secure` headers. A view that
+/// does not exist or does not render (past a limit, say) answers `500` with no detail, so
+/// nothing about the template leaks to the client.
+pub fn Views.page(v: Views, name: str, data: std.json.Value, status: u16 = 200) -> http.Response {
+    let r: Option<str> = try v.render(name, data)
+    match move r {
+        .Some(html) => secure(http.Response { status, content_type: "text/html; charset=utf-8", headers: "", body: http.Body.Text(html) }),
+        .None => problem(500, "the page could not be rendered"),
+    }
+}

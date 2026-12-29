@@ -1,0 +1,108 @@
+namespace example
+
+/// A note, as the API takes and returns it.
+@derive(std.Json, Eq, Show)
+pub struct Note {
+    pub title: str
+    pub stars: u64 = 3
+    /// The uploaded file's safe name; left out of the JSON when there is none.
+    @std.Json(omit_empty: true) pub file: str = ""
+}
+
+/// What `POST /api/notes` accepts. The schema is the only place the rules live: the handler
+/// never sees a body that breaks them.
+pub const NOTE_SCHEMA: str = r#"{
+    "type": "object",
+    "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "stars": { "type": "integer", "minimum": 1, "maximum": 5 }
+    },
+    "required": ["title"],
+    "additionalProperties": false
+}"#
+
+pub const LAYOUT: str = r#"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>{{title}}</title>
+<h1>{{title}}</h1>
+{{>notes}}
+<form method="post" action="/notes" enctype="multipart/form-data">
+  <input name="title" required maxlength="80">
+  <input type="file" name="file">
+  <button>Add</button>
+</form>
+</html>
+"#
+
+pub const NOTES: str = r#"<ul>
+{{#notes}}
+  <li>{{title}} {{#file}}<small>({{file}})</small>{{/file}}</li>
+{{/notes}}
+{{^notes}}
+  <li>No notes yet.</li>
+{{/notes}}
+</ul>
+"#
+
+/// The site. `views` and `schema` are compiled once, in `main`.
+pub layer Site(move views: web.Views, move schema: jsonschema.Schema): http.App {
+    let notes: std.sync.Shared<std.sync.Mutex<Vec<Note>>> = std.sync.Shared.new_mutex<Vec<Note>>([])
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Post, "/notes", 1)?
+        b.add(.Get, "/api/notes", 2)?
+        b.add(.Post, "/api/notes", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if web.precheck(req) is .Some(answer) { return answer }
+        try {
+            match req.route_id() {
+                0 => {
+                    let all = std.sync.Shared.with_mutex(notes, { ns => ns.clone() })
+                    let data = std.json.Value.parse("{\"title\": \"Notes\", \"notes\": ${std.json.encode(all)}}") ?? std.json.Value.Null
+                    views.page("layout", data)
+                }
+                1 => {
+                    // The HTML form: a title and an optional file, then back to the page.
+                    let parts = web.upload(req)?
+                    let title = (multipart.field(parts, "title") ?? "").trim().clone()
+                    if title.is_empty() || title.len() > 80 { web.refuse(422, "a title of 1 to 80 characters is needed")? }
+                    let file = if multipart.file_index(parts, "file") is .Some(i) { parts[i].safe_filename() ?? "" } else { "" }
+                    let note = Note { title, file }
+                    std.sync.Shared.with_mutex(notes, { mut ns => ns.push(note.clone()) })
+                    web.secure(http.Response.empty(303).with_header("Location", "/"))
+                }
+                2 => {
+                    let all = std.sync.Shared.with_mutex(notes, { ns => ns.clone() })
+                    web.secure(http.Response.json(200, all))
+                }
+                _ => {
+                    let note = web.typed_body<Note>(req, schema)?
+                    std.sync.Shared.with_mutex(notes, { mut ns => ns.push(note.clone()) })
+                    web.secure(http.Response.json(201, note))
+                }
+            }
+        } catch {
+            http.Answered { answer } => answer,
+        }
+    }
+}
+
+/// Compiles the views and the schema, failing at start-up if either is broken.
+pub fn site_parts() -> (web.Views, jsonschema.Schema) fails { web.ViewError, jsonschema.Error } {
+    let files: Vec<(str, str)> = [("layout", LAYOUT), ("notes", NOTES)]
+    let views = web.Views.new(files)?
+    let schema = jsonschema.compile_text(NOTE_SCHEMA)?
+    (views, schema)
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, web.ViewError, jsonschema.Error } {
+    let (views, schema) = site_parts()?
+    provide { std.sys.Host, Site(views, schema) } {
+        std.sys.Stdio.eprintln("http://localhost:8080/")
+        http.serve(8080)?
+    }
+}

@@ -1,0 +1,33 @@
+/// RFC 9457 problem answers shared by the rest of `web`.
+namespace web
+
+/// One refused part of a request body, as a JSON Schema validator reported it.
+@derive(std.Json, Eq, Show)
+pub struct FieldError {
+    /// Where in the body: a JSON Pointer such as `/items/0/name`, empty for the whole body.
+    pub instance: str
+    /// The schema keyword that refused it, such as `#/properties/name/minLength`.
+    pub keyword: str
+    pub message: str
+}
+
+/// The `422` answer for a body that breaks its schema: the RFC 9457 members plus `errors`, and
+/// `truncated` when there were more errors than the validator keeps.
+@derive(std.Json)
+pub struct InvalidBody {
+    @std.Json(flatten: true) pub problem: http.ProblemDetails
+    pub errors: Vec<FieldError>
+    pub truncated: bool
+}
+
+/// An `application/problem+json` answer with `status`, its standard title, and `detail`.
+pub fn problem(status: u16, detail: str) -> http.Response {
+    let p = http.ProblemDetails.from_status(status)
+    p.detail = detail.clone()
+    secure(http.Response.problem(p))
+}
+
+/// Stops the handler with `problem(status, detail)`.
+pub fn refuse(status: u16, detail: str) fails { http.Answered } {
+    fail http.Answered { answer: problem(status, detail) }
+}

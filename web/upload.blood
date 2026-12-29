@@ -1,0 +1,25 @@
+/// File uploads (`multipart/form-data`) with limits on by default.
+namespace web
+
+/// The parts of a `multipart/form-data` body, within `limits`. Fails with an answer ready to
+/// send: `415` for another content type, `413` past a limit, `400` for a malformed or ambiguous
+/// body. The server's own body limit (`http.Config`, 1 MiB by default) applies first.
+pub fn upload(req: http.Request, limits: multipart.Limits = multipart.Limits {}) -> Vec<multipart.Part> fails { http.Answered } {
+    let ct = req.header("content-type") ?? ""
+    let r = try multipart.parse_with(ct, req.body_bytes(), limits)
+    match move r {
+        .Ok(parts) => parts,
+        .Err(e) => {
+            fail http.Answered { answer: problem(upload_status(e.kind), "${e}") }
+        }
+    }
+}
+
+/// The status for a refused upload.
+pub fn upload_status(k: multipart.ErrorKind) -> u16 {
+    match k {
+        .NotMultipart => 415,
+        .BodyTooLarge | .TooManyParts | .HeadersTooLarge | .FieldTooLarge | .FileTooLarge => 413,
+        _ => 400,
+    }
+}

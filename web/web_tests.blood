@@ -1,0 +1,230 @@
+/// The kit end to end: requests go through `http.call` into a test app, with no socket.
+namespace web.tests
+
+priv const NOTE_SCHEMA: str = r#"{
+    "type": "object",
+    "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "stars": { "type": "integer", "minimum": 1, "maximum": 5 }
+    },
+    "required": ["title"],
+    "additionalProperties": false
+}"#
+
+@derive(std.Json, Eq, Show)
+priv struct Note {
+    title: str
+    stars: u64 = 3
+}
+
+priv fn note_schema() -> jsonschema.Schema {
+    let .Ok(s) = try jsonschema.compile_text(NOTE_SCHEMA) else {
+        assert false
+        return note_schema()
+    }
+    s
+}
+
+priv fn views() -> web.Views {
+    let files: Vec<(str, str)> = [
+        ("layout", "<!doctype html><title>{{title}}</title>{{>body}}"),
+        ("body", "<h1>{{title}}</h1><ul>{{#notes}}<li title='{{title}}'>{{title}}</li>{{/notes}}</ul>"),
+        ("huge", "{{#l}}{{#l}}{{#l}}{{#l}}x{{/l}}{{/l}}{{/l}}{{/l}}"),
+    ]
+    let .Ok(v) = try web.Views.new(files) else {
+        assert false
+        return views()
+    }
+    v
+}
+
+priv layer TestApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/notes", 0)?
+        b.add(.Post, "/typed", 1)?
+        b.add(.Post, "/upload", 2)?
+        b.add(.Get, "/", 3)?
+        b.add(.Get, "/huge", 4)?
+        b.add(.Get, "/nowhere", 5)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if web.precheck(req, web.OriginPolicy { trusted: ["https://admin.example.com"] }) is .Some(answer) { return answer }
+        try {
+            match req.route_id() {
+                0 => {
+                    let v = web.json_body(req, note_schema())?
+                    web.secure(http.Response.json(201, v))
+                }
+                1 => {
+                    let n = web.typed_body<Note>(req, note_schema())?
+                    web.secure(http.Response.text(201, "${n.title}:${n.stars}"))
+                }
+                2 => {
+                    let parts = web.upload(req, multipart.Limits { max_file_bytes: 16 })?
+                    let i = multipart.file_index(parts, "doc") ?? 0
+                    let name = parts[i].safe_filename() ?? "upload.bin"
+                    web.secure(http.Response.text(201, name))
+                }
+                3 => {
+                    let data = std.json.Value.parse(r#"{"title": "Notes <&>", "notes": [{"title": "' onclick='x"}]}"#) ?? std.json.Value.Null
+                    views().page("layout", data)
+                }
+                4 => {
+                    let items = "["
+                    for _ in 0u64..99 { items.push("0,") }
+                    items.push("0]")
+                    let data = std.json.Value.parse("{\"l\": ${items}}") ?? std.json.Value.Null
+                    views().page("huge", data)
+                }
+                _ => views().page("no such view", std.json.Value.Null),
+            }
+        } catch {
+            http.Answered { answer } => answer,
+        }
+    }
+}
+
+priv fn body_text(r: http.Response) -> str {
+    std.bytes.to_str(r.body.as_bytes()) ?? ""
+}
+
+priv fn post(target: str, headers: str, body: str) -> http.Response {
+    provide { TestApp } { http.call(.Post, target, headers, body) }
+}
+
+priv fn get(target: str) -> http.Response {
+    provide { TestApp } { http.call(.Get, target) }
+}
+
+priv const JSON: str = "Content-Type: application/json\r\nSec-Fetch-Site: same-origin"
+
+test "a body the schema accepts reaches the handler" {
+    let r = post("/notes", JSON, r#"{"title": "milk", "stars": 4}"#)
+    assert r.status == 201
+    assert body_text(r) == r#"{"stars":4,"title":"milk"}"# || body_text(r) == r#"{"title":"milk","stars":4}"#
+}
+
+test "a body that breaks the schema is a 422 problem listing every violation" {
+    let r = post("/notes", JSON, r#"{"title": "", "stars": 9, "admin": true}"#)
+    assert r.status == 422
+    assert r.content_type == "application/problem+json"
+    let .Ok(p) = try std.json.Value.parse(body_text(r)) else {
+        assert false
+        return
+    }
+    assert p.get_view("status") is .Some(s) && s.as_u64() == .Some(422)
+    let .Some(errors) = p.get_view("errors") else {
+        assert false
+        return
+    }
+    assert errors.len() == 3
+    let text = body_text(r)
+    assert text.contains("/properties/title/minLength")
+    assert text.contains("/properties/stars/maximum")
+    assert text.contains("/additionalProperties")
+}
+
+test "not JSON, a repeated key, the wrong content type and bad UTF-8 are refused before the schema" {
+    assert post("/notes", JSON, "{\"title\": ").status == 400
+    assert post("/notes", JSON, r#"{"title": "a", "title": "b"}"#).status == 400
+    assert post("/notes", "Content-Type: text/plain\r\nSec-Fetch-Site: same-origin", r#"{"title": "a"}"#).status == 415
+    assert post("/notes", "Sec-Fetch-Site: same-origin", r#"{"title": "a"}"#).status == 415
+    assert post("/notes", "Content-Type: application/merge-patch+json; charset=utf-8\r\nSec-Fetch-Site: same-origin", r#"{"title": "a"}"#).status == 201
+}
+
+test "typed bodies are checked by the schema, then decoded" {
+    let r = post("/typed", JSON, r#"{"title": "tea"}"#)
+    assert r.status == 201
+    assert body_text(r) == "tea:3"
+    assert post("/typed", JSON, r#"{"stars": 2}"#).status == 422
+}
+
+test "is_json_type takes application/json and +json types only" {
+    assert web.is_json_type("application/json")
+    assert web.is_json_type("Application/JSON; charset=utf-8")
+    assert web.is_json_type("application/problem+json")
+    assert !web.is_json_type("text/json+x")
+    assert !web.is_json_type("application/jsonp")
+    assert !web.is_json_type("")
+}
+
+priv fn form(file_bytes: str) -> str {
+    let b = "--XyZ\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"../../etc/passwd\"\r\nContent-Type: text/plain\r\n\r\n"
+    b.push(file_bytes)
+    b.push("\r\n--XyZ--\r\n")
+    b
+}
+
+priv const FORM: str = "Content-Type: multipart/form-data; boundary=XyZ\r\nSec-Fetch-Site: same-origin"
+
+test "uploads: a safe file name, 413 past a limit, 400 for a broken body, 415 for another type" {
+    let ok = post("/upload", FORM, form("hello"))
+    assert ok.status == 201
+    assert body_text(ok) == "passwd"
+    assert post("/upload", FORM, form("this is more than sixteen bytes")).status == 413
+    assert post("/upload", FORM, "--XyZ\r\nContent-Disposition: form-data; name=\"doc\"\r\n\r\nno end").status == 400
+    assert post("/upload", "Content-Type: application/json\r\nSec-Fetch-Site: same-origin", "{}").status == 415
+    assert web.upload_status(.FileTooLarge) == 413
+    assert web.upload_status(.BadHeader) == 400
+}
+
+test "pages are escaped, carry security headers, and a broken render is a bare 500" {
+    let r = get("/")
+    assert r.status == 200
+    assert r.content_type == "text/html; charset=utf-8"
+    let html = body_text(r)
+    assert html.contains("<h1>Notes &lt;&amp;&gt;</h1>")
+    assert html.contains("<li title='&#39; onclick=&#39;x'>")
+    assert r.header("content-security-policy") == .Some(web.DEFAULT_CSP)
+    assert r.header("x-content-type-options") == .Some("nosniff")
+    assert r.header("x-frame-options") == .Some("DENY")
+    let huge = get("/huge")
+    assert huge.status == 500
+    assert !body_text(huge).contains("TooMuchWork")
+    assert get("/nowhere").status == 500
+}
+
+test "views refuse a duplicate name or a broken template at start-up" {
+    let dup: Vec<(str, str)> = [("a", "x"), ("a", "y")]
+    let r = try web.Views.new(dup)
+    assert r is .Err(.Duplicate { name }) && name == "a"
+    let broken: Vec<(str, str)> = [("a", "{{#open}}")]
+    let r2 = try web.Views.new(broken)
+    assert r2 is .Err(.Parse { name, error }) && name == "a" && error.kind == .UnclosedSection
+}
+
+test "cross-site requests that could change something are refused, the rest pass" {
+    let body = r#"{"title": "x"}"#
+    let ct = "Content-Type: application/json\r\n"
+    assert post("/notes", "${ct}Sec-Fetch-Site: cross-site", body).status == 403
+    assert post("/notes", "${ct}Sec-Fetch-Site: same-site", body).status == 403
+    assert post("/notes", "${ct}Sec-Fetch-Site: same-origin", body).status == 201
+    assert post("/notes", "${ct}Sec-Fetch-Site: none", body).status == 201
+    // No Fetch Metadata: Origin against Host.
+    assert post("/notes", "${ct}Origin: https://evil.example", body).status == 403
+    assert post("/notes", "${ct}Origin: null", body).status == 403
+    assert post("/notes", "${ct}Origin: http://localhost", body).status == 201
+    // Neither header: not a browser, so no cookies to abuse.
+    assert post("/notes", ct, body).status == 201
+    // A trusted origin passes even cross-site.
+    assert post("/notes", "${ct}Sec-Fetch-Site: cross-site\r\nOrigin: https://admin.example.com", body).status == 201
+    // A GET is never refused.
+    provide { TestApp } {
+        assert http.call(.Get, "/", "Sec-Fetch-Site: cross-site").status == 200
+    }
+}
+
+test "unknown routes and methods answer 404 and 405 with security headers" {
+    let r = get("/missing")
+    assert r.status == 404
+    assert r.header("x-content-type-options") == .Some("nosniff")
+    assert post("/", "Sec-Fetch-Site: same-origin", "").status == 405
+}
+
+test "secure keeps headers the app set itself" {
+    let r = http.Response.text(200, "x").with_header("Content-Security-Policy", "default-src 'none'")
+    let s = web.secure(r)
+    assert s.header("content-security-policy") == .Some("default-src 'none'")
+    assert s.header("referrer-policy") == .Some("strict-origin-when-cross-origin")
+}

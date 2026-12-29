@@ -1,0 +1,26 @@
+/// The notes site through `http.call`, with no socket.
+namespace example.tests
+
+priv fn text(r: http.Response) -> str {
+    std.bytes.to_str(r.body.as_bytes()) ?? ""
+}
+
+test "the site takes notes from the API and the form, and lists them escaped" {
+    let (views, schema) = example.site_parts()?
+    provide { example.Site(views, schema) } {
+        let json = "Content-Type: application/json\r\nSec-Fetch-Site: same-origin"
+        let made = http.call(.Post, "/api/notes", json, r#"{"title": "milk <b>", "stars": 5}"#)
+        assert made.status == 201
+        assert http.call(.Post, "/api/notes", json, r#"{"title": ""}"#).status == 422
+        let form = "--B\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nreport\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../evil.txt\"\r\n\r\nhi\r\n--B--\r\n"
+        let posted = http.call(.Post, "/notes", "Content-Type: multipart/form-data; boundary=B\r\nSec-Fetch-Site: same-origin", form)
+        assert posted.status == 303
+        assert posted.header("location") == .Some("/")
+        let page = text(http.call(.Get, "/"))
+        assert page.contains("<li>milk &lt;b&gt; </li>")
+        assert page.contains("<li>report <small>(evil.txt)</small></li>")
+        assert !page.contains("<small>()</small>")
+        assert text(http.call(.Get, "/api/notes")) == r#"[{"title":"milk <b>","stars":5},{"title":"report","stars":3,"file":"evil.txt"}]"#
+        assert http.call(.Post, "/api/notes", "Content-Type: application/json\r\nSec-Fetch-Site: cross-site", r#"{"title": "x"}"#).status == 403
+    }
+}

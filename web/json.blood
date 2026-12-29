@@ -1,0 +1,56 @@
+/// Request bodies in JSON, checked against a JSON Schema before the handler sees them.
+namespace web
+
+/// The body of `req` as JSON that `schema` accepts. Fails with an answer ready to send:
+/// - `415` unless `Content-Type` is `application/json` or another `+json` type;
+/// - `400` for a body that is not UTF-8, not JSON, or repeats a key in an object (parsers
+///   disagree on which copy wins, so a validator and the app could see different values);
+/// - `422` with every violation (up to the schema's `max_errors`) in `errors`.
+pub fn json_body(req: http.Request, schema: jsonschema.Schema) -> std.json.Value fails { http.Answered } {
+    let text = json_text(req)?
+    let .Ok(value) = try jsonschema.parse_json(text) else {
+        refuse(400, "the body is not valid JSON, or repeats a key")?
+        return std.json.Value.Null
+    }
+    let report = schema.validate(value)
+    if !report.valid {
+        let errors: Vec<FieldError> = []
+        for v in report.errors {
+            errors.push(FieldError { instance: v.instance.clone(), keyword: v.keyword.clone(), message: v.message.clone() })
+        }
+        let p = http.ProblemDetails.from_status(422)
+        p.detail = "the body does not match its schema"
+        let body = InvalidBody { problem: p, errors, truncated: report.truncated }
+        fail http.Answered { answer: secure(http.Response.problem_json(422, body)) }
+    }
+    value
+}
+
+/// The body of `req` checked as `json_body` does, then decoded as `T`. A body the schema accepts
+/// but `T` cannot hold (the schema and the type disagree) fails with `422`.
+pub fn typed_body<T: std.Json>(req: http.Request, schema: jsonschema.Schema) -> T fails { http.Answered } {
+    let _ = json_body(req, schema)?
+    let text = json_text(req)?
+    let .Ok(value) = try std.json.decode<T>(text) else {
+        fail http.Answered { answer: problem(422, "the body does not have the expected shape") }
+    }
+    value
+}
+
+/// The body as text, after the `Content-Type` and UTF-8 checks.
+priv fn json_text(req: http.Request) -> str fails { http.Answered } {
+    let ct = req.header("content-type") ?? ""
+    if !is_json_type(ct) { refuse(415, "send the body as application/json")? }
+    let .Ok(text) = try std.bytes.to_str(req.body_bytes()) else {
+        refuse(400, "the body is not UTF-8")?
+        return ""
+    }
+    text.clone()
+}
+
+/// Is `ct` `application/json` or a `+json` type, parameters such as `charset` aside.
+pub fn is_json_type(ct: str) -> bool {
+    let semi = ct.find(";") ?? ct.len()
+    let media = std.text.ascii_lower_str(ct[0..semi].trim())
+    media == "application/json" || (media.starts_with("application/") && media.ends_with("+json"))
+}

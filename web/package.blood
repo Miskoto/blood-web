@@ -1,0 +1,14 @@
+/// `web`: the pieces a web app needs on top of Blood's `http`, safe by default: JSON bodies
+/// checked against a JSON Schema, file uploads, HTML pages from Mustache templates, CSRF
+/// protection and security headers.
+Package {
+    name: "web"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jsonschema", source: .Git { url: "https://github.com/Miskoto/blood-jsonschema.git", tag: "v0.1.0", path: "jsonschema" }, caps: [] }
+        Dep { name: "multipart", source: .Git { url: "https://github.com/Miskoto/blood-multipart.git", tag: "v0.1.0", path: "multipart" }, caps: [] }
+        Dep { name: "mustache", source: .Git { url: "https://github.com/Miskoto/blood-mustache.git", tag: "v0.1.0", path: "mustache" }, caps: [] }
+    ]
+}

@@ -1,0 +1,15 @@
+/// `example`: a small notes site on `web`: an HTML page with a form that takes a file, and a
+/// JSON API whose bodies are checked against a schema. `blood run example.main`, then open
+/// http://localhost:8080/.
+Package {
+    name: "example"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    entry: "example.main"
+    deps: [
+        Dep { name: "web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jsonschema", source: .Git { url: "https://github.com/Miskoto/blood-jsonschema.git", tag: "v0.1.0", path: "jsonschema" }, caps: [] }
+        Dep { name: "multipart", source: .Git { url: "https://github.com/Miskoto/blood-multipart.git", tag: "v0.1.0", path: "multipart" }, caps: [] }
+    ]
+}

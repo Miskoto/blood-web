@@ -1,0 +1,85 @@
+/// Checks that run before a handler, and headers added to every answer.
+namespace web
+
+/// Origins allowed to send unsafe requests besides the site itself, written as a browser sends
+/// them in `Origin`: `https://admin.example.com`.
+pub struct OriginPolicy {
+    pub trusted: Vec<str> = []
+}
+
+/// What to answer before the handler runs, if anything: `404` or `405` for a request no route
+/// takes, then `403` for a cross-origin request that could change something (see
+/// `cross_origin_refusal`). `None` means go on.
+pub fn precheck(req: http.Request, policy: OriginPolicy = OriginPolicy {}) -> Option<http.Response> {
+    if http.unmatched_response(req) is .Some(answer) { return .Some(secure(answer)) }
+    cross_origin_refusal(req, policy)
+}
+
+/// Protection against cross-site request forgery without tokens, as Go 1.25's
+/// `CrossOriginProtection` does it. `GET`, `HEAD` and `OPTIONS` pass, since they must not change
+/// anything. Any other method passes only when the browser says the request comes from this site:
+/// - `Sec-Fetch-Site` is `same-origin` or `none` (typed in by the user), which every browser
+///   since 2023 sends;
+/// - or, without it, `Origin` names the same host as `Host`;
+/// - or there is neither header, which means it is not a browser, so there is no cookie to
+///   abuse.
+/// An origin in `policy.trusted` always passes. Everything else answers `403`.
+pub fn cross_origin_refusal(req: http.Request, policy: OriginPolicy = OriginPolicy {}) -> Option<http.Response> {
+    let m = req.method()
+    if m == .Get || m == .Head || m == .Options { return .None }
+    let origin = req.header("origin")
+    if origin is .Some(o) && is_trusted(policy, o) { return .None }
+    if req.header("sec-fetch-site") is .Some(site) {
+        let s = std.text.ascii_lower_str(site)
+        if s == "same-origin" || s == "none" { return .None }
+        return .Some(problem(403, "cross-origin request refused"))
+    }
+    let .Some(o) = origin else { return .None }
+    let host = req.header("host") ?? ""
+    if !host.is_empty() && origin_host(o).eq_ignore_ascii_case(host) { return .None }
+    .Some(problem(403, "cross-origin request refused"))
+}
+
+/// Is `origin` one of the trusted ones (ASCII case aside).
+priv fn is_trusted(policy: OriginPolicy, origin: str) -> bool {
+    for t in policy.trusted {
+        if t.eq_ignore_ascii_case(origin) { return true }
+    }
+    false
+}
+
+/// The `host[:port]` of an origin such as `https://example.com:8443`, or `""` for `null` and
+/// anything else that is not `scheme://host`.
+priv fn origin_host(origin: str) -> str {
+    let .Ok(at) = try origin.find("://") else { return "" }
+    let rest = origin[at + 3..origin.len()]
+    if rest.contains("/") { return "" }
+    rest.clone()
+}
+
+/// The content security policy `secure` sets when the answer has none: only this site's own
+/// scripts, styles and images, no plugins, no `<base>` rewrites, no framing by other sites, and
+/// forms that post only back here.
+pub const DEFAULT_CSP: str = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+
+/// `r` with the headers every answer should carry, each one only if `r` does not set it already:
+/// - `Content-Security-Policy: DEFAULT_CSP`;
+/// - `X-Content-Type-Options: nosniff`, so a browser never runs an upload as a script;
+/// - `X-Frame-Options: DENY`, for browsers that predate `frame-ancestors`;
+/// - `Referrer-Policy: strict-origin-when-cross-origin`;
+/// - `Cross-Origin-Opener-Policy: same-origin`.
+pub fn secure(move r: http.Response) -> http.Response {
+    let out = r
+    out = add_missing(move out, "Content-Security-Policy", DEFAULT_CSP)
+    out = add_missing(move out, "X-Content-Type-Options", "nosniff")
+    out = add_missing(move out, "X-Frame-Options", "DENY")
+    out = add_missing(move out, "Referrer-Policy", "strict-origin-when-cross-origin")
+    out = add_missing(move out, "Cross-Origin-Opener-Policy", "same-origin")
+    out
+}
+
+/// `r` with `name: value` added unless `r` has a `name` header already.
+priv fn add_missing(move r: http.Response, name: str, value: str) -> http.Response {
+    if r.header(name).is_some() { return r }
+    r.with_added_header(name, value)
+}
