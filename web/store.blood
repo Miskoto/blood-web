@@ -1,0 +1,156 @@
+/// Sessions kept on the server: the cookie holds only a signed random id, so a session can be
+/// ended at once, one at a time or every session of a user.
+namespace web
+
+/// A live session.
+pub struct Session {
+    /// Its id, 64 hex digits. Never put it in a URL or a log.
+    pub id: str
+    pub user: str
+    pub data: str
+}
+
+/// Why a session could not be started.
+@derive(Show, Copy)
+pub enum SessionError {
+    /// More than `MAX_SESSION_BYTES` of user and data.
+    TooLarge
+    /// No random bytes for the id.
+    NoRandom
+}
+
+priv struct Stored {
+    user: str
+    data: str
+    created: i64
+    seen: i64
+}
+
+/// Sessions in this process's memory, shared by every request that holds the store. Like the
+/// `std.sync.Shared` inside it, it is linear: give another holder `share()`, end each with
+/// `release`. Sessions do not survive a restart, and two processes do not see each other's.
+pub struct SessionStore {
+    priv secret: Vec<u8>
+    priv map: std.sync.Shared<std.sync.Mutex<Map<str, Stored>>>
+    /// The cookie's name; `__Host-` makes browsers take it only with `Secure`, `Path=/` and no
+    /// `Domain`.
+    pub name: str = "__Host-sid"
+    /// A session ends this long after it started, however busy it is.
+    pub max_age_secs: u64 = 604800
+    /// A session ends after this long without a request.
+    pub idle_secs: u64 = 86400
+    /// Most sessions held at once. When full, expired ones go first, then the one idle longest.
+    pub max_sessions: u64 = 100000
+}
+
+/// A store whose cookies are signed with `secret` (32 bytes or more, kept out of the code).
+pub fn SessionStore.new(secret: [u8]) -> SessionStore fails { WeakSecret } {
+    if secret.len() < 32 { fail WeakSecret {} }
+    let key: Vec<u8> = []
+    for b in secret { key.push(b) }
+    let m: Map<str, Stored> = Map.new()
+    SessionStore { secret: key, map: std.sync.Shared.new_mutex<Map<str, Stored>>(m) }
+}
+
+/// Another handle on the same sessions.
+pub fn SessionStore.share(s: SessionStore) -> SessionStore {
+    SessionStore {
+        secret: s.secret.clone(),
+        map: std.sync.Shared.share(s.map),
+        name: s.name.clone(),
+        max_age_secs: s.max_age_secs,
+        idle_secs: s.idle_secs,
+        max_sessions: s.max_sessions,
+    }
+}
+
+/// Ends this handle; the sessions go when the last one does.
+pub fn SessionStore.release(move s: SessionStore) {
+    let SessionStore { map, .. } = move s
+    std.sync.Shared.release_mutex(move map)
+}
+
+/// Starts a session for `user` holding `data`, under a fresh random id, and gives the
+/// `Set-Cookie` value for it. Call it at every login, so an id from before the login (one an
+/// attacker planted, say) never becomes a logged-in one.
+pub fn SessionStore.start(s: SessionStore, user: str, data: str, now_secs: i64) -> str needs { std.sys.Random } fails { SessionError } {
+    if user.len() + data.len() > MAX_SESSION_BYTES { fail SessionError.TooLarge }
+    let .Ok(raw) = try std.sys.Random.bytes(32) else { fail SessionError.NoRandom }
+    let id = ""
+    std.enc.push_hex(mut id, raw.view_of(), 32)
+    let cap = if s.max_sessions == 0 { 1u64 } else { s.max_sessions }
+    let max_age = s.max_age_secs.to_i64()
+    let idle = s.idle_secs.to_i64()
+    std.sync.Shared.with_mutex(s.map, { mut m =>
+        if m.len() >= cap { prune(mut m, now_secs, max_age, idle) }
+        if m.len() >= cap { evict_stalest(mut m) }
+        m.insert(id.clone(), Stored { user: user.clone(), data: data.clone(), created: now_secs, seen: now_secs })
+    })
+    let signed = http.Cookie.sign(s.secret.view_of(), id)
+    http.Cookie.format(s.name, signed, http.CookieOptions { max_age: .Some(s.max_age_secs) }) ?? ""
+}
+
+/// The session `req` carries, or `None`: no cookie, a forged one, one ended, or one past its
+/// time or idle too long. Reading it counts as activity.
+pub fn SessionStore.read(s: SessionStore, req: http.Request, now_secs: i64) -> Option<Session> {
+    let id = cookie_id(s, req)?
+    let max_age = s.max_age_secs.to_i64()
+    let idle = s.idle_secs.to_i64()
+    std.sync.Shared.with_mutex(s.map, { mut m =>
+        let .Some(e) = m.remove(id.clone()) else { return .None }
+        if now_secs - e.created >= max_age || now_secs - e.seen >= idle { return .None }
+        let out = Session { id: id.clone(), user: e.user.clone(), data: e.data.clone() }
+        m.insert(id.clone(), Stored { user: e.user, data: e.data, created: e.created, seen: now_secs })
+        .Some(out)
+    })
+}
+
+/// Ends the session `req` carries, on the server, and gives the `Set-Cookie` value that
+/// clears it in the browser. A copy of the cookie is worthless from now on.
+pub fn SessionStore.end(s: SessionStore, req: http.Request) -> str {
+    if cookie_id(s, req) is .Some(id) {
+        let _ = std.sync.Shared.with_mutex(s.map, { mut m => m.remove(id.clone()) })
+    }
+    http.Cookie.format(s.name, "", http.CookieOptions { max_age: .Some(0) }) ?? ""
+}
+
+/// Ends every session of `user` (after a password change, or "log out everywhere"), and says
+/// how many there were.
+pub fn SessionStore.end_user(s: SessionStore, user: str) -> u64 {
+    std.sync.Shared.with_mutex(s.map, { mut m =>
+        let before = m.len()
+        m.retain({ _k, v => v.user != user })
+        before - m.len()
+    })
+}
+
+/// How many sessions are held, expired ones included until they are pruned.
+pub fn SessionStore.count(s: SessionStore) -> u64 {
+    std.sync.Shared.with_mutex(s.map, { mut m => m.len() })
+}
+
+/// The id in `req`'s session cookie, if its signature holds.
+priv fn cookie_id(s: SessionStore, req: http.Request) -> Option<str> {
+    let header = req.header("cookie")?
+    let value = http.Cookie.get(header, s.name)?
+    let id = http.Cookie.verify(s.secret.view_of(), value)?
+    if id.len() != 64 { return .None }
+    .Some(id)
+}
+
+/// Drops sessions past their time or idle too long.
+priv fn prune(mut m: Map<str, Stored>, now: i64, max_age: i64, idle: i64) {
+    m.retain({ _k, v => now - v.created < max_age && now - v.seen < idle })
+}
+
+/// Drops the session idle longest.
+priv fn evict_stalest(mut m: Map<str, Stored>) {
+    let keys = m.keys()
+    let values = m.values_view()
+    if keys.is_empty() { return }
+    let oldest = 0u64
+    for i in 1..keys.len() {
+        if values[i].seen < values[oldest].seen { oldest = i }
+    }
+    let _ = m.remove(keys[oldest].clone())
+}

@@ -12,7 +12,9 @@ The pieces a web app needs on top of [Blood](https://github.com/anomalyco/blood)
 - static files that cannot leave their folder;
 - sessions in signed cookies, password hashing, rate limits;
 - an allow-list of host names and redirects that stay on the site;
-- mail from templates, with links that point only at the site and one-time tokens for them.
+- mail from templates, with links that point only at the site and one-time tokens for them, sent in the background;
+- sessions kept on the server, which can be ended at once;
+- the client's address from a proxy you run, for limits per address.
 
 It builds on three libraries, [blood-jsonschema](https://github.com/Miskoto/blood-jsonschema), [blood-multipart](https://github.com/Miskoto/blood-multipart) and [blood-mustache](https://github.com/Miskoto/blood-mustache), on [blood-smtp](https://github.com/Miskoto/blood-smtp) for mail, and on Blood's own `ratelimit` and Argon2.
 
@@ -27,7 +29,7 @@ Package {
     name: "app"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
-        Dep { name: "web", source: .Git { url: "https://github.com/Miskoto/blood-web.git", tag: "v0.1.2", path: "web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web", source: .Git { url: "https://github.com/Miskoto/blood-web.git", tag: "v0.1.3", path: "web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jsonschema", source: .Git { url: "https://github.com/Miskoto/blood-jsonschema.git", tag: "v0.1.0", path: "jsonschema" }, caps: [] }
     ]
@@ -114,6 +116,50 @@ fn reset_letter(mailer: web.Mailer, views: web.Views, tokens: web.Tokens, user_i
 
 Send it with `mailer.send(letter)?`. When the link is opened, `tokens.check(token, scope, now_secs)` with the user's current password hash says whether it may still be used. After the password changes it may not.
 
+## Sessions, mail and limits in one server
+
+`SessionStore`, `Outbox` and `Throttle` are shared by every request, so they are linear: a layer takes its handle by `move` into a `let` and releases it in a `defer`. The mail worker runs in a `fork` beside the server.
+
+```blood
+layer Site(move given_sessions: web.SessionStore, move given_outbox: web.Outbox): http.App needs { std.sys.Random, std.sys.Clock } {
+    let sessions: web.SessionStore = move given_sessions
+    defer web.SessionStore.release(move sessions)
+    let outbox: web.Outbox = move given_outbox
+    defer web.Outbox.release(move outbox)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/me", 0)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if web.precheck(req) is .Some(answer) { return answer }
+        let now = std.time.wall_ns() / 1000000000
+        match sessions.read(req, now) {
+            .Some(s) => http.Response.text(200, s.user),
+            .None => web.problem(401, "log in first"),
+        }
+    }
+}
+
+pub fn main() fails { web.WeakSecret } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let secret = std.bytes.of_str(std.sys.Env.var("SESSION_SECRET") ?? "")
+        let sessions = web.SessionStore.new(secret.view_of())?
+        let (outbox, worker) = web.mail_queue()
+        let m = mailer()   // built before the fork: a task cannot read the environment
+        scope {
+            let mail = fork { worker.run(m) }
+            let served: Option<()> = provide { Site(sessions.share(), outbox.share()) } { try http.serve(8080) }
+            outbox.close()      // the worker sends what is queued, then stops
+            let _ = mail.join_ok()
+            worker.release()
+            outbox.release()
+            sessions.release()
+            if served.is_none() { std.sys.Stdio.eprintln("the server could not start") }
+        }
+    }
+}
+```
+
 ## API
 
 | | |
@@ -142,6 +188,15 @@ Send it with `mailer.send(letter)?`. When the link is opened, `tokens.check(toke
 | `mailer.link(path) -> Option<str>` | `base_url` + `path`, if `path` is a path on this site. |
 | `mailer.send(message) -> smtp.Report` | Delivers through blood-smtp: TLS before any password, one deadline. |
 | `Tokens.new(secret)`, `tokens.make(TokenScope { purpose, subject, state }, now_secs, max_age_secs = 3600) -> str`, `tokens.check(token, scope, now_secs) -> bool` | Signed one-time tokens for links in letters: reset a password, confirm an address. |
+| `SessionStore.new(secret)` | Sessions kept on the server. Fields: `name` (`__Host-sid`), `max_age_secs` (7 days), `idle_secs` (1 day), `max_sessions` (100,000). |
+| `store.start(user, data, now_secs) -> str` / `store.read(req, now_secs) -> Option<Session>` | A new session under a fresh random id, as a `Set-Cookie` value; the session a request carries. |
+| `store.end(req) -> str` / `store.end_user(user) -> u64` | Ends one session on the server, or every session of a user. |
+| `mail_queue(capacity = 1000) -> (Outbox, MailWorker)` | An outbox for handlers and the worker that empties it. |
+| `outbox.post(letter) -> bool` / `outbox.stats()` / `outbox.close()` | Queues a letter without waiting (`false` if full or closed); counts; no more letters. |
+| `worker.run(mailer, attempts = 3, retry_ms = 5000) -> MailStats` | Sends until the outbox is closed and empty, retrying only temporary failures (`is_temporary`). |
+| `ProxyPolicy { header = "x-forwarded-for", hops = 1 }` / `client_address(req, policy) -> Option<str>` | The client's address as your proxy reports it, in canonical form. |
+| `rate_key(req, policy) -> str` | A key for `Throttle`: the IPv4 address, the IPv6 `/64`, or `"unknown"`. |
+| `canonical_ip(text) -> Option<str>` | One spelling for an IPv4 or IPv6 address, or `None`. |
 | `cross_origin_refusal(req, policy) -> Option<http.Response>` | The cross-origin check alone. |
 | `secure(response) -> http.Response` | Adds the security headers the response does not set itself. |
 | `problem(status, detail) -> http.Response` | An RFC 9457 `application/problem+json` answer. |
@@ -194,6 +249,9 @@ Send it with `mailer.send(letter)?`. When the link is opened, `tokens.check(toke
 - **Links in letters cannot be pointed elsewhere.** A password-reset link built from the request's `Host` goes wherever an attacker's `Host` says, and the victim's token goes with it. Links come from `Mailer.base_url` only, which must be just `http(s)://host[:port]`, and `link` takes only a path on the site.
 - **Link tokens work once.** `tokens.make(TokenScope { purpose: "reset", subject: user_id, state: password_hash }, now)` signs the purpose, the user, the expiry and the state that using the token changes. Once the password changes, the same token no longer checks, as with Django's password-reset tokens. A token made for one purpose does not work for another, the state never appears in it, and every field is length-prefixed so none can slide into the next.
 - **Letters cannot inject headers.** blood-smtp refuses line breaks in subjects and names and anything but a plain address, and `letter` checks the whole message before it returns. The HTML part is escaped like a page; the text part shows data as it is.
+- **Sessions on the server end when you say.** The cookie `__Host-sid` holds only a random 32-byte id, signed so that guessed ids cost nothing to refuse. Logging out removes the session on the server, so a stolen copy of the cookie stops working at once, and `end_user` ends every session of a user after a password change. A session ends after `idle_secs` without a request and after `max_age_secs` however busy, as OWASP's session cheat sheet asks. `start` always makes a new id, so an id planted before login never becomes a logged-in one. The store holds at most `max_sessions`; when full, expired sessions go first, then the one idle longest.
+- **Mail never holds up a request.** `outbox.post` returns at once, and `false` when the outbox is full, so a flood of sign-ups cannot fill memory. The worker retries only failures that may pass (no connection, a timeout, a `4xx`), so a refused address is not hammered.
+- **The client's address cannot be faked from the client side.** With `X-Forwarded-For`, each proxy appends what it saw, so the client is `hops` entries from the right and anything the client wrote stands to the left of it, ignored. This is how Express's `trust proxy` with a hop count works. Entries that are not plain addresses are refused, and every address gets one spelling, so `2001:DB8::1` and `2001:db8:0:0:0:0:0:1` count as one. `rate_key` limits IPv6 by `/64`, since one home or phone usually has a whole `/64`.
 - **Pages are escaped.** `{{x}}` is safe in text and in attributes quoted either way. Every render has limits on output size and work, so neither a template nor request data can make one run for ever.
 - **A schema rules the body.** The validator never fetches anything, runs every pattern in linear time and fails closed at its depth and step limits. It compares numbers exactly.
 - **Uploads have limits:** 10 MiB a file and 32 MiB a body by default. The server's own body limit applies first. Ambiguous bodies are refused, and so are file names that disagree.
@@ -203,7 +261,7 @@ Send it with `mailer.send(letter)?`. When the link is opened, `tokens.check(toke
 
 ```sh
 blood pkg lock
-blood test web         # 32 tests, end to end through http.call, no socket; native (needs LLVM on PATH)
+blood test web         # 44 tests, end to end through http.call, no socket; native (needs LLVM on PATH)
 blood test example     # the example site
 ```
 
@@ -222,10 +280,16 @@ Not from a list of holes. Each part copies what an established framework does by
 | Signed cookie sessions | Rails and Flask cookie sessions, the `__Host-` prefix of RFC 6265bis |
 | Passwords | OWASP Password Storage Cheat Sheet (Argon2id) |
 | Reset and confirmation tokens | Django `PasswordResetTokenGenerator` |
+| Server-side sessions, idle and absolute timeouts, new id at login | OWASP Session Management Cheat Sheet |
+| Client address from a proxy by hop count | Express `trust proxy`, MDN on `X-Forwarded-For` |
+| Mail queue with retries only for temporary failures | Rails Active Job / Action Mailer `deliver_later`, SMTP `4xx` vs `5xx` (RFC 5321) |
 | Links in mail from configuration, not `Host` | Django `SITE_URL` practice, the password-reset poisoning reports |
 | Problem answers | RFC 9457 |
 
-Not yet: sending mail in the background (`send` runs in the handler, so a slow mail server holds that request up to `server.timeout_ms`), sessions stored on the server (to end a stolen one at once), and streaming uploads past the server's body limit. Client addresses: Blood's `http` does not yet hand a handler the peer address, so a per-address limit needs a proxy you trust to pass it in a header.
+Not yet:
+- **The connection's own address.** Blood's `http` does not hand a handler the peer address, although `std.os.peer_addr` exists. Until it does, `client_address` trusts the proxy header, so the app's port must be reachable only through your proxy, and the proxy must set the header rather than add a second line of it (`header` reads the first).
+- **Sessions and the outbox are in memory.** They do not survive a restart and are not shared between processes. A letter still queued when the process stops is lost.
+- Streaming uploads past the server's body limit.
 
 ## License
 

@@ -12,7 +12,9 @@
 - статические файлы, которые не выпускают за пределы своей папки;
 - сессии в подписанных cookie, хэширование паролей, лимиты частоты запросов;
 - белый список имён хоста и редиректы, которые не уводят с сайта;
-- письма из шаблонов, со ссылками только на свой сайт и одноразовыми токенами для них.
+- письма из шаблонов, со ссылками только на свой сайт и одноразовыми токенами для них, с отправкой в фоне;
+- сессии на сервере, которые можно завершить сразу;
+- адрес клиента от вашего прокси, для лимитов по адресу.
 
 Набор стоит на трёх библиотеках, [blood-jsonschema](https://github.com/Miskoto/blood-jsonschema), [blood-multipart](https://github.com/Miskoto/blood-multipart) и [blood-mustache](https://github.com/Miskoto/blood-mustache), на [blood-smtp](https://github.com/Miskoto/blood-smtp) для почты, а также на `ratelimit` и Argon2 из самого Blood.
 
@@ -27,7 +29,7 @@ Package {
     name: "app"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
-        Dep { name: "web", source: .Git { url: "https://github.com/Miskoto/blood-web.git", tag: "v0.1.2", path: "web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web", source: .Git { url: "https://github.com/Miskoto/blood-web.git", tag: "v0.1.3", path: "web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jsonschema", source: .Git { url: "https://github.com/Miskoto/blood-jsonschema.git", tag: "v0.1.0", path: "jsonschema" }, caps: [] }
     ]
@@ -114,6 +116,50 @@ fn reset_letter(mailer: web.Mailer, views: web.Views, tokens: web.Tokens, user_i
 
 Отправка — `mailer.send(letter)?`. Когда ссылку открывают, `tokens.check(token, scope, now_secs)` с текущим хэшем пароля пользователя говорит, годится ли она ещё. После смены пароля — уже нет.
 
+## Сессии, почта и лимиты в одном сервере
+
+`SessionStore`, `Outbox` и `Throttle` общие для всех запросов, поэтому они линейные: слой забирает свою ссылку через `move` в `let` и освобождает её в `defer`. Почтовый обработчик работает в `fork` рядом с сервером.
+
+```blood
+layer Site(move given_sessions: web.SessionStore, move given_outbox: web.Outbox): http.App needs { std.sys.Random, std.sys.Clock } {
+    let sessions: web.SessionStore = move given_sessions
+    defer web.SessionStore.release(move sessions)
+    let outbox: web.Outbox = move given_outbox
+    defer web.Outbox.release(move outbox)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/me", 0)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if web.precheck(req) is .Some(answer) { return answer }
+        let now = std.time.wall_ns() / 1000000000
+        match sessions.read(req, now) {
+            .Some(s) => http.Response.text(200, s.user),
+            .None => web.problem(401, "сначала войдите"),
+        }
+    }
+}
+
+pub fn main() fails { web.WeakSecret } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let secret = std.bytes.of_str(std.sys.Env.var("SESSION_SECRET") ?? "")
+        let sessions = web.SessionStore.new(secret.view_of())?
+        let (outbox, worker) = web.mail_queue()
+        let m = mailer()   // до fork: задача не может читать окружение
+        scope {
+            let mail = fork { worker.run(m) }
+            let served: Option<()> = provide { Site(sessions.share(), outbox.share()) } { try http.serve(8080) }
+            outbox.close()      // the worker sends what is queued, then stops
+            let _ = mail.join_ok()
+            worker.release()
+            outbox.release()
+            sessions.release()
+            if served.is_none() { std.sys.Stdio.eprintln("the server could not start") }
+        }
+    }
+}
+```
+
 ## API
 
 | | |
@@ -142,6 +188,15 @@ fn reset_letter(mailer: web.Mailer, views: web.Views, tokens: web.Tokens, user_i
 | `mailer.link(path) -> Option<str>` | `base_url` + `path`, если `path` — путь на этом сайте. |
 | `mailer.send(message) -> smtp.Report` | Доставка через blood-smtp: TLS до любого пароля, один общий таймаут. |
 | `Tokens.new(secret)`, `tokens.make(TokenScope { purpose, subject, state }, now_secs, max_age_secs = 3600) -> str`, `tokens.check(token, scope, now_secs) -> bool` | Подписанные одноразовые токены для ссылок в письмах: сброс пароля, подтверждение адреса. |
+| `SessionStore.new(secret)` | Сессии на сервере. Поля: `name` (`__Host-sid`), `max_age_secs` (7 дней), `idle_secs` (1 день), `max_sessions` (100 000). |
+| `store.start(user, data, now_secs) -> str` / `store.read(req, now_secs) -> Option<Session>` | Новая сессия под свежим случайным id, в виде значения `Set-Cookie`; сессия, которую несёт запрос. |
+| `store.end(req) -> str` / `store.end_user(user) -> u64` | Завершает одну сессию на сервере или все сессии пользователя. |
+| `mail_queue(capacity = 1000) -> (Outbox, MailWorker)` | Почтовый ящик для обработчиков и задача, которая его разбирает. |
+| `outbox.post(letter) -> bool` / `outbox.stats()` / `outbox.close()` | Ставит письмо в очередь без ожидания (`false`, если очередь полна или закрыта); счётчики; больше писем не будет. |
+| `worker.run(mailer, attempts = 3, retry_ms = 5000) -> MailStats` | Отправляет, пока ящик не закрыт и не пуст; повторяет только временные сбои (`is_temporary`). |
+| `ProxyPolicy { header = "x-forwarded-for", hops = 1 }` / `client_address(req, policy) -> Option<str>` | Адрес клиента, как его сообщает ваш прокси, в каноническом виде. |
+| `rate_key(req, policy) -> str` | Ключ для `Throttle`: адрес IPv4, сеть IPv6 `/64` или `"unknown"`. |
+| `canonical_ip(text) -> Option<str>` | Одно написание для адреса IPv4 или IPv6, или `None`. |
 | `cross_origin_refusal(req, policy) -> Option<http.Response>` | Только проверка источника. |
 | `secure(response) -> http.Response` | Добавляет заголовки безопасности, которых ответ не задал сам. |
 | `problem(status, detail) -> http.Response` | Ответ `application/problem+json` по RFC 9457. |
@@ -194,6 +249,9 @@ fn reset_letter(mailer: web.Mailer, views: web.Views, tokens: web.Tokens, user_i
 - **Ссылку в письме нельзя направить на чужой сайт.** Ссылка для сброса пароля, собранная из `Host` запроса, ведёт туда, куда укажет `Host` злоумышленника, и токен жертвы уходит вместе с ней. Ссылки строятся только из `Mailer.base_url`, а он должен быть ровно `http(s)://host[:port]`; `link` принимает только путь на этом сайте.
 - **Токен из ссылки работает один раз.** `tokens.make(TokenScope { purpose: "reset", subject: user_id, state: password_hash }, now)` подписывает назначение, пользователя, срок и состояние, которое меняется при использовании токена. После смены пароля тот же токен уже не проходит, как токены сброса пароля в Django. Токен для одного назначения не годится для другого, состояние в нём не видно, а каждое поле предварено длиной, чтобы одно не могло «перетечь» в другое.
 - **Письмо не может внедрить заголовки.** blood-smtp отвергает переводы строк в темах и именах и всё, кроме простого адреса, а `letter` проверяет письмо целиком, прежде чем вернуть его. HTML-часть экранируется как страница, текстовая показывает данные как есть.
+- **Сессии на сервере завершаются, когда вы скажете.** В cookie `__Host-sid` лежит только случайный 32-байтный id, подписанный, чтобы угаданные id отвергались даром. Выход удаляет сессию на сервере, так что украденная копия cookie сразу перестаёт работать, а `end_user` завершает все сессии пользователя после смены пароля. Сессия заканчивается после `idle_secs` без запросов и после `max_age_secs` при любой активности, как требует шпаргалка OWASP по сессиям. `start` всегда заводит новый id, так что подсунутый до входа id никогда не станет id вошедшего пользователя. Хранилище держит не больше `max_sessions`; когда оно полно, сначала уходят истёкшие сессии, затем та, что простаивала дольше всех.
+- **Почта никогда не задерживает запрос.** `outbox.post` возвращается сразу и даёт `false`, если очередь полна, так что лавина регистраций не забьёт память. Обработчик повторяет только сбои, которые могут пройти (нет соединения, таймаут, `4xx`), и не долбит отвергнутый адрес.
+- **Адрес клиента нельзя подделать со стороны клиента.** В `X-Forwarded-For` каждый прокси дописывает адрес, который видел, поэтому клиент стоит в `hops` позициях справа, а всё, что написал сам клиент, оказывается левее и игнорируется. Так работает `trust proxy` с числом прокси в Express. Записи, которые не являются простыми адресами, отвергаются, а у каждого адреса одно написание, так что `2001:DB8::1` и `2001:db8:0:0:0:0:0:1` считаются одним. `rate_key` ограничивает IPv6 по `/64`, потому что у одного дома или телефона обычно целая `/64`.
 - **Страницы экранируются.** `{{x}}` безопасен в тексте и в атрибутах с любыми кавычками. У каждого вывода есть лимиты на размер результата и объём работы, поэтому ни шаблон, ни данные запроса не заставят его идти вечно.
 - **Тело подчиняется схеме.** Валидатор ничего не скачивает, выполняет любой шаблон за линейное время и на лимитах глубины и шагов отвечает «невалидно». Числа он сравнивает точно.
 - **У загрузок есть лимиты:** по умолчанию 10 МиБ на файл и 32 МиБ на тело. Сначала действует лимит тела самого сервера. Неоднозначные тела отвергаются, как и расходящиеся имена файла.
@@ -203,7 +261,7 @@ fn reset_letter(mailer: web.Mailer, views: web.Views, tokens: web.Tokens, user_i
 
 ```sh
 blood pkg lock
-blood test web         # 32 теста, сквозных через http.call, без сокета; нативно (нужен LLVM в PATH)
+blood test web         # 44 теста, сквозных через http.call, без сокета; нативно (нужен LLVM в PATH)
 blood test example     # пример-сайт
 ```
 
@@ -222,10 +280,16 @@ blood test example     # пример-сайт
 | Сессии в подписанных cookie | сессии Rails и Flask, префикс `__Host-` из RFC 6265bis |
 | Пароли | OWASP Password Storage Cheat Sheet (Argon2id) |
 | Токены сброса и подтверждения | Django `PasswordResetTokenGenerator` |
+| Сессии на сервере, простой и абсолютный таймауты, новый id при входе | OWASP Session Management Cheat Sheet |
+| Адрес клиента от прокси по числу прокси | Express `trust proxy`, MDN о `X-Forwarded-For` |
+| Очередь писем с повтором только временных сбоев | Rails Active Job / Action Mailer `deliver_later`, SMTP `4xx` против `5xx` (RFC 5321) |
 | Ссылки в письмах из настроек, а не из `Host` | практика Django с адресом сайта, отчёты о password-reset poisoning |
 | Ответы об ошибках | RFC 9457 |
 
-Пока нет: отправки почты в фоне (`send` работает внутри обработчика, так что медленный почтовый сервер задерживает этот запрос на время до `server.timeout_ms`), сессий, хранящихся на сервере (чтобы украденную можно было завершить сразу), и потоковой загрузки больше лимита тела сервера. Адрес клиента: `http` из Blood пока не отдаёт обработчику адрес собеседника, поэтому для лимита по адресу нужен доверенный прокси, который передаст его в заголовке.
+Пока нет:
+- **Собственного адреса соединения.** `http` из Blood не отдаёт обработчику адрес собеседника, хотя `std.os.peer_addr` существует. Пока этого нет, `client_address` доверяет заголовку прокси, так что порт приложения должен быть доступен только через ваш прокси, а прокси должен задавать заголовок, а не добавлять вторую строку (`header` читает первую).
+- **Сессии и очередь писем живут в памяти.** Они не переживают перезапуск и не общие для нескольких процессов. Письмо, оставшееся в очереди при остановке процесса, теряется.
+- Потоковой загрузки больше лимита тела сервера.
 
 ## Лицензия
 

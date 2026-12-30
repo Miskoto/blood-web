@@ -1,0 +1,60 @@
+/// Background mail.
+namespace web.outbox
+
+priv fn mailer() -> web.Mailer {
+    web.Mailer {
+        from: smtp.Address.named("Shop", "shop@example.com"),
+        base_url: "https://example.com",
+        server: smtp.net.Server { host: "127.0.0.1", port: 1, timeout_ms: 2000 },
+        config: smtp.Config { helo_name: "example.com", tls: .Plaintext },
+    }
+}
+
+priv fn letter(n: u64) -> smtp.Message {
+    smtp.Message { from: smtp.Address.new("shop@example.com"), to: [smtp.Address.new("ann@example.org")], subject: "n${n}", text: "x", id: "id${n}" }
+}
+
+test "a full or closed outbox takes nothing, and the worker sends what it took" {
+    let (o, w) = web.mail_queue(2)
+    assert o.post(letter(1))
+    assert o.post(letter(2))
+    assert !o.post(letter(3))
+    o.close()
+    assert !o.post(letter(4))
+    assert o.stats().queued == 2
+    provide { std.sys.Host } {
+        let st = w.run(mailer(), 2, 10)
+        assert st.queued == 2 && st.sent == 0 && st.failed == 2
+        assert !st.last_error.is_empty()
+    }
+    assert o.stats().failed == 2
+    w.release()
+    o.release()
+}
+
+test "the worker runs beside the handlers that post" {
+    let (o, w) = web.mail_queue(100)
+    let poster = o.share()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let t = fork { w.run(mailer(), 1, 0) }
+            for i in 0u64..5 { assert poster.post(letter(i)) }
+            poster.close()
+            let st = t.join_ok()
+            assert st.queued == 5 && st.failed == 5 && st.sent == 0
+        }
+    }
+    poster.release()
+    w.release()
+    o.release()
+}
+
+test "only temporary failures are tried again" {
+    let e = smtp.Error { kind: .Network, stage: .Connect }
+    assert web.is_temporary(e)
+    assert web.is_temporary(smtp.Error { kind: .Timeout, stage: .Data })
+    assert web.is_temporary(smtp.Error { kind: .Rejected, stage: .Rcpt, code: 451 })
+    assert !web.is_temporary(smtp.Error { kind: .Rejected, stage: .Rcpt, code: 550 })
+    assert !web.is_temporary(smtp.Error { kind: .AuthFailed, stage: .Auth, code: 535 })
+    assert !web.is_temporary(smtp.Error { kind: .InvalidAddress, stage: .Setup })
+}

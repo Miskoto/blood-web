@@ -1,0 +1,140 @@
+/// The client's address, as a reverse proxy you run reports it.
+namespace web
+
+/// What the proxy in front of the app tells it. Blood's `http` does not yet give a handler the
+/// address of the connection, so this is the only way to know it, and it is only as true as
+/// the proxy: the app's own port must not be reachable except through it, or anyone can write
+/// the header. The proxy must set the header, not add a second line of it.
+pub struct ProxyPolicy {
+    /// `x-forwarded-for`, where each proxy appends the address it saw (nginx:
+    /// `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for`), or a one-address header
+    /// such as `x-real-ip` (nginx: `proxy_set_header X-Real-IP $remote_addr`).
+    pub header: str = "x-forwarded-for"
+    /// How many proxies you run in front of the app. The client is the entry that many places
+    /// from the right; everything left of it came from the client and is ignored.
+    pub hops: u64 = 1
+}
+
+/// The client's address in canonical form (`203.0.113.7`, IPv6 as eight lowercase groups), or
+/// `None`: no header, fewer entries than `hops`, or an entry that is not a plain address (no
+/// ports, zones, brackets or names). Two spellings of one address give the same text.
+pub fn client_address(req: http.Request, policy: ProxyPolicy) -> Option<str> {
+    if policy.hops == 0 { return .None }
+    let value = req.header(policy.header)?
+    let entries = value.split(",")
+    if entries.len() < policy.hops { return .None }
+    let entry = std.text.trim(entries[entries.len() - policy.hops])
+    canonical_ip(entry)
+}
+
+/// A key for rate limits: the client's IPv4 address, its IPv6 `/64` network (one home or
+/// phone usually holds a whole `/64`, so single IPv6 addresses are free to change), or
+/// `"unknown"`, which all such requests share.
+pub fn rate_key(req: http.Request, policy: ProxyPolicy) -> str {
+    let .Some(a) = client_address(req, policy) else { return "unknown" }
+    if !a.contains(":") { return a }
+    let groups = a.split(":")
+    "${groups[0]}:${groups[1]}:${groups[2]}:${groups[3]}::/64"
+}
+
+/// `s` as a canonical IPv4 or IPv6 address, or `None`. An IPv4-mapped IPv6 address
+/// (`::ffff:1.2.3.4`) gives the IPv4 form.
+pub fn canonical_ip(s: str) -> Option<str> {
+    if s.is_empty() || s.len() > 45 { return .None }
+    if !s.contains(":") {
+        let v4 = parse_v4(s)?
+        return .Some(show_v4(v4))
+    }
+    let g = parse_v6(s)?
+    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xffff {
+        return .Some("${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}")
+    }
+    let out = ""
+    for i in 0u64..8 {
+        if i > 0 { out.push(":") }
+        push_hex16(mut out, g[i])
+    }
+    .Some(out)
+}
+
+priv fn show_v4(p: Vec<u64>) -> str {
+    "${p[0]}.${p[1]}.${p[2]}.${p[3]}"
+}
+
+/// Four decimal parts 0..=255, no leading zeros, no signs or spaces.
+priv fn parse_v4(s: str) -> Option<Vec<u64>> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let out: Vec<u64> = []
+    for p in parts {
+        if p.is_empty() || p.len() > 3 || (p.len() > 1 && p.byte(0) == '0') { return .None }
+        let n = 0u64
+        for i in 0..p.len() {
+            let c = p.byte(i)
+            if c < '0' || c > '9' { return .None }
+            n = n * 10 + (c - '0').to_u64()
+        }
+        if n > 255 { return .None }
+        out.push(n)
+    }
+    .Some(out)
+}
+
+/// Eight 16-bit groups, with at most one `::` and an optional IPv4 tail.
+priv fn parse_v6(s: str) -> Option<Vec<u64>> {
+    let head: Vec<u64> = []
+    let tail: Vec<u64> = []
+    let gap = false
+    let halves = s.split("::")
+    if halves.len() > 2 { return .None }
+    if halves.len() == 2 { gap = true }
+    if !groups_v6(halves[0], mut head, halves.len() == 1) { return .None }
+    if gap && !groups_v6(halves[1], mut tail, true) { return .None }
+    let total = head.len() + tail.len()
+    if gap && total > 7 { return .None }
+    if !gap && total != 8 { return .None }
+    let out: Vec<u64> = []
+    for g in head { out.push(g) }
+    for _ in total..8 { if gap { out.push(0) } }
+    for g in tail { out.push(g) }
+    if out.len() != 8 { return .None }
+    .Some(out)
+}
+
+/// The `:`-separated groups of one side of `::` into `out`; an IPv4 tail counts as two groups
+/// and is allowed only at the end of the address (`last`).
+priv fn groups_v6(s: str, mut out: Vec<u64>, last: bool) -> bool {
+    if s.is_empty() { return true }
+    let parts = s.split(":")
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if i == parts.len() - 1 && last && p.contains(".") {
+            let .Some(v4) = parse_v4(p) else { return false }
+            out.push(v4[0] * 256 + v4[1])
+            out.push(v4[2] * 256 + v4[3])
+            continue
+        }
+        if p.is_empty() || p.len() > 4 { return false }
+        let n = 0u64
+        for j in 0..p.len() {
+            let c = p.byte(j)
+            let d = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { return false }
+            n = n * 16 + d
+        }
+        out.push(n)
+    }
+    true
+}
+
+/// `n` in lowercase hex without leading zeros.
+priv fn push_hex16(mut out: str, n: u64) {
+    let digits = "0123456789abcdef"
+    let started = false
+    for k in 0u64..4 {
+        let d = (n >> ((3 - k) * 4)) & 15
+        if d != 0 || started || k == 3 {
+            out.push(digits[d..d + 1])
+            started = true
+        }
+    }
+}

@@ -1,0 +1,121 @@
+/// Mail sent in the background: a handler posts a letter and answers at once, and a worker
+/// task sends it, retrying when the failure is temporary.
+namespace web
+
+/// What the worker has done so far.
+pub struct MailStats {
+    pub queued: u64 = 0
+    pub sent: u64 = 0
+    pub failed: u64 = 0
+    /// The last failure, as blood-smtp words it. It never holds a password.
+    pub last_error: str = ""
+}
+
+/// Where handlers post letters. Linear: give another holder `share()`, end each with `release`.
+pub struct Outbox {
+    priv sink: std.sync.Sink<smtp.Message>
+    priv stats: std.sync.Shared<std.sync.Mutex<MailStats>>
+}
+
+/// The task that sends what was posted. Run it with `run`, in a `fork` next to the server,
+/// and `release` it after.
+pub struct MailWorker {
+    priv ch: std.sync.Channel<smtp.Message>
+    priv stats: std.sync.Shared<std.sync.Mutex<MailStats>>
+}
+
+/// An outbox holding up to `capacity` letters (at least 1), and the worker that empties it.
+pub fn mail_queue(capacity: u64 = 1000) -> (Outbox, MailWorker) {
+    let cap = if capacity == 0 { 1u64 } else { capacity }
+    let ch: std.sync.Channel<smtp.Message> = std.sync.Channel.new<smtp.Message>(cap)
+    let stats = std.sync.Shared.new_mutex<MailStats>(MailStats {})
+    let out = Outbox { sink: ch.sink(), stats: std.sync.Shared.share(stats) }
+    (out, MailWorker { ch, stats })
+}
+
+/// Queues `letter` without waiting. `false` when the outbox is full or closed: the letter was
+/// not taken, and the handler decides (answer `503`, say, or send it itself).
+pub fn Outbox.post(o: Outbox, move letter: smtp.Message) -> bool {
+    match o.sink.try_send(move letter) {
+        .Ok(_) => {
+            std.sync.Shared.with_mutex(o.stats, { mut st => st.queued = st.queued + 1 })
+            true
+        }
+        _ => false,
+    }
+}
+
+/// What the worker has done so far.
+pub fn Outbox.stats(o: Outbox) -> MailStats {
+    std.sync.Shared.with_mutex(o.stats, { mut st => MailStats { queued: st.queued, sent: st.sent, failed: st.failed, last_error: st.last_error.clone() } })
+}
+
+/// Another handle on the same outbox.
+pub fn Outbox.share(o: Outbox) -> Outbox {
+    Outbox { sink: std.sync.Sink.share(o.sink), stats: std.sync.Shared.share(o.stats) }
+}
+
+/// No more letters, for every holder: the worker sends what is queued, then `run` returns.
+pub fn Outbox.close(o: Outbox) {
+    std.sync.Sink.close(o.sink)
+}
+
+/// Ends this handle.
+pub fn Outbox.release(move o: Outbox) {
+    let Outbox { sink, stats } = move o
+    std.sync.Sink.release(move sink)
+    std.sync.Shared.release_mutex(move stats)
+}
+
+/// Sends every letter posted, until the outbox is closed and empty, and gives the final count.
+/// A letter whose failure is temporary (no connection, a timeout, a `4xx` reply) is tried up to
+/// `attempts` times, `retry_ms` apart; one the server refuses for good (`5xx`, a bad address) is
+/// counted as failed at once. One letter at a time, so a slow server delays the queue, never a
+/// request.
+pub fn MailWorker.run(w: MailWorker, mailer: Mailer, attempts: u64 = 3, retry_ms: u64 = 5000) -> MailStats needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let ch = w.ch
+    let stats = w.stats
+    loop {
+        let next = try ch.recv()
+        let .Ok(letter) = next else { break }
+        let sent = false
+        let tries = 0u64
+        let error = ""
+        while !sent && tries < attempts {
+            tries = tries + 1
+            let r = try mailer.send(letter)
+            match r {
+                .Ok(_) => { sent = true }
+                .Err(e) => {
+                    error = "$e"
+                    if !is_temporary(e) { break }
+                    if tries < attempts { std.sys.Clock.sleep(std.time.millis(retry_ms.to_i64())) }
+                }
+            }
+        }
+        std.sync.Shared.with_mutex(stats, { mut st =>
+            if sent { st.sent = st.sent + 1 } else {
+                st.failed = st.failed + 1
+                st.last_error = error.clone()
+            }
+        })
+    }
+    std.sync.Shared.with_mutex(stats, { mut st => MailStats { queued: st.queued, sent: st.sent, failed: st.failed, last_error: st.last_error.clone() } })
+}
+
+/// Ends the worker, once `run` has returned.
+pub fn MailWorker.release(move w: MailWorker) {
+    let MailWorker { ch, stats } = move w
+    std.sync.Channel.release(move ch)
+    std.sync.Shared.release_mutex(move stats)
+}
+
+/// Is a failure worth trying again later: no connection, a timeout, or a `4xx` reply. A `5xx`
+/// refusal or a bad letter is not.
+pub fn is_temporary(e: smtp.Error) -> bool {
+    match e.kind {
+        .Network | .Timeout => true,
+        .Rejected => e.code >= 400 && e.code < 500,
+        _ => false,
+    }
+}

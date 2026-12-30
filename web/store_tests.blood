@@ -1,0 +1,172 @@
+/// Sessions kept on the server, through http.call.
+namespace web.store
+
+priv fn secret(fill: u8) -> Vec<u8> {
+    let s: Vec<u8> = []
+    for _ in 0u64..32 { s.push(fill) }
+    s
+}
+
+priv fn store() -> web.SessionStore {
+    let .Ok(s) = try web.SessionStore.new(secret(5).view_of()) else {
+        assert false
+        return store()
+    }
+    s
+}
+
+priv fn now_of(req: http.Request) -> i64 {
+    let t = req.header("x-now") ?? "1000"
+    let n = 0i64
+    for i in 0..t.len() { n = n * 10 + (t.byte(i) - '0').to_i64() }
+    n
+}
+
+priv layer Site(move given: web.SessionStore): http.App needs { std.sys.Random } {
+    let store: web.SessionStore = move given
+    defer web.SessionStore.release(move store)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/login/*user", 0)?
+        b.add(.Get, "/me", 1)?
+        b.add(.Post, "/logout", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let now = now_of(req)
+        match req.route_id() {
+            0 => {
+                let user = req.param(0) ?? ""
+                let r: Option<str> = try store.start(user, "cart=3", now)
+                web.with_cookie(http.Response.text(200, "in"), r ?? "")
+            }
+            1 => {
+                let s = store.read(req, now)
+                http.Response.text(200, if s is .Some(x) { "${x.user}|${x.data}" } else { "-" })
+            }
+            _ => web.with_cookie(http.Response.text(200, "out"), store.end(req)),
+        }
+    }
+}
+
+/// The `name=value` part of a `Set-Cookie` value.
+priv fn pair(r: http.Response) -> str {
+    let c = r.header("set-cookie") ?? ""
+    let semi = c.find(";") ?? c.len()
+    c[0..semi].clone()
+}
+
+priv fn me(cookie: str, now: i64) -> str needs { http.App } {
+    let r = http.call(.Get, "/me", "Cookie: ${cookie}\r\nX-Now: ${now}")
+    std.bytes.to_str(r.body.as_bytes()) ?? ""
+}
+
+test "a session ends on the server: a copied cookie is worthless after logout" {
+    let s = store()
+    provide { std.sys.Random.Live, Site(s.share()) } {
+        let login = http.call(.Post, "/login/ann", "X-Now: 1000")
+        let c = login.header("set-cookie") ?? ""
+        assert c.starts_with("__Host-sid=") && c.contains("; Secure") && c.contains("; HttpOnly") && c.contains("SameSite=Lax")
+        let p = pair(login)
+        assert me(p, 1001) == "ann|cart=3"
+        let copy = p.clone()
+        let out = http.call(.Post, "/logout", "Cookie: ${p}\r\nX-Now: 1002")
+        assert (out.header("set-cookie") ?? "").contains("Max-Age=0")
+        assert me(copy, 1003) == "-"
+        assert s.count() == 0
+    }
+    s.release()
+}
+
+test "ending a user ends every session of theirs and no one else's" {
+    let s = store()
+    provide { std.sys.Random.Live, Site(s.share()) } {
+        let a1 = pair(http.call(.Post, "/login/ann", ""))
+        let a2 = pair(http.call(.Post, "/login/ann", ""))
+        let b = pair(http.call(.Post, "/login/bob", ""))
+        assert a1 != a2
+        assert s.count() == 3
+        assert s.end_user("ann") == 2
+        assert me(a1, 1000) == "-" && me(a2, 1000) == "-"
+        assert me(b, 1000) == "bob|cart=3"
+    }
+    s.release()
+}
+
+test "sessions end when idle, and at their age however busy" {
+    let s = store()
+    s.idle_secs = 100
+    s.max_age_secs = 250
+    provide { std.sys.Random.Live, Site(s.share()) } {
+        let p = pair(http.call(.Post, "/login/ann", "X-Now: 1000"))
+        assert me(p, 1099) == "ann|cart=3"
+        // Activity moves the idle limit on.
+        assert me(p, 1198) == "ann|cart=3"
+        assert me(p, 1249) == "ann|cart=3"
+        // The age limit does not move.
+        assert me(p, 1250) == "-"
+        let q = pair(http.call(.Post, "/login/bob", "X-Now: 2000"))
+        assert me(q, 2100) == "-"
+    }
+    s.release()
+}
+
+test "forged, unsigned and foreign cookies are no session" {
+    let s = store()
+    provide { std.sys.Random.Live, Site(s.share()) } {
+        let p = pair(http.call(.Post, "/login/ann", ""))
+        let eq = p.find("=") ?? 0
+        let signed = p[eq + 1..p.len()].clone()
+        // The id alone, without its signature.
+        let id_hex = signed[0..signed.find(".") ?? 0].clone()
+        assert me("__Host-sid=${id_hex}", 1000) == "-"
+        // The same id signed with another secret.
+        let other = secret(6)
+        let raw = std.bytes.to_str(std.enc.hex_decode_vec(id_hex) ?? []) ?? ""
+        assert me("__Host-sid=${http.Cookie.sign(other.view_of(), raw)}", 1000) == "-"
+        // A well-signed id the store never handed out.
+        let made = ""
+        for _ in 0u64..64 { made.push("a") }
+        let s5 = secret(5)
+        assert me("__Host-sid=${http.Cookie.sign(s5.view_of(), made)}", 1000) == "-"
+        assert me("other=${signed}", 1000) == "-"
+        assert me(p, 1000) == "ann|cart=3"
+    }
+    s.release()
+}
+
+test "a full store drops expired sessions first, then the one idle longest" {
+    let s = store()
+    s.max_sessions = 2
+    s.idle_secs = 100
+    provide { std.sys.Random.Live, Site(s.share()) } {
+        let a = pair(http.call(.Post, "/login/ann", "X-Now: 1000"))
+        let b = pair(http.call(.Post, "/login/bob", "X-Now: 1010"))
+        assert me(a, 1020) == "ann|cart=3"
+        // Full: bob was idle longest, so bob goes.
+        let c = pair(http.call(.Post, "/login/cat", "X-Now: 1030"))
+        assert s.count() == 2
+        assert me(b, 1031) == "-" && me(a, 1031) == "ann|cart=3" && me(c, 1031) == "cat|cart=3"
+        // Later both have expired: they are pruned, nothing live is evicted.
+        let d = pair(http.call(.Post, "/login/dan", "X-Now: 5000"))
+        assert s.count() == 1 && me(d, 5001) == "dan|cart=3"
+    }
+    s.release()
+}
+
+test "weak secrets and oversized sessions are refused" {
+    let short: Vec<u8> = [1, 2, 3]
+    match move try web.SessionStore.new(short.view_of()) {
+        .Ok(x) => {
+            x.release()
+            assert false
+        }
+        .Err(_) => {}
+    }
+    let s = store()
+    let big = ""
+    for _ in 0u64..(web.MAX_SESSION_BYTES + 1) { big.push("x") }
+    provide { std.sys.Random.Live } {
+        let r2 = try s.start("ann", big, 0)
+        assert r2 is .Err(.TooLarge)
+    }
+    s.release()
+}

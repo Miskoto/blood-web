@@ -1,0 +1,56 @@
+/// The client's address from a proxy header.
+namespace web.client
+
+priv layer Echo(move policy: web.ProxyPolicy): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let a = web.client_address(req, policy) ?? "-"
+        http.Response.text(200, "${a} ${web.rate_key(req, policy)}")
+    }
+}
+
+priv fn seen(headers: str, hops: u64 = 1, header: str = "x-forwarded-for") -> str {
+    provide { Echo(web.ProxyPolicy { header: header.clone(), hops }) } {
+        let r = http.call(.Get, "/", headers)
+        std.bytes.to_str(r.body.as_bytes()) ?? ""
+    }
+}
+
+test "the client is the entry hops places from the right; what the client wrote is ignored" {
+    assert seen("X-Forwarded-For: 203.0.113.7") == "203.0.113.7 203.0.113.7"
+    // A client that sends its own X-Forwarded-For only adds entries on the left.
+    assert seen("X-Forwarded-For: 6.6.6.6, 1.1.1.1 ,203.0.113.7") == "203.0.113.7 203.0.113.7"
+    assert seen("X-Forwarded-For: 6.6.6.6, 203.0.113.7, 10.0.0.2", 2) == "203.0.113.7 203.0.113.7"
+    assert seen("X-Forwarded-For: 10.0.0.2", 2) == "- unknown"
+    assert seen("") == "- unknown"
+    assert seen("X-Forwarded-For: 203.0.113.7", 0) == "- unknown"
+    assert seen("X-Real-IP: 2001:DB8::1\r\nX-Forwarded-For: 6.6.6.6", 1, "x-real-ip") == "2001:db8:0:0:0:0:0:1 2001:db8:0:0::/64"
+}
+
+test "only plain addresses count, in one spelling" {
+    for bad in ["", "localhost", "1.2.3", "1.2.3.4.5", "256.1.1.1", "01.2.3.4", "1.2.3.4:80", "[::1]", "::1%eth0", "fe80::1::2", "1:2:3:4:5:6:7:8:9", "12345::", "g::1", " 1.2.3.4", "1.2.3.-4", "1.2.3.4/24", "::ffff:1.2.3", "1.2.3.4::"] {
+        assert web.canonical_ip(bad).is_none()
+    }
+    assert web.canonical_ip("0.0.0.0") == .Some("0.0.0.0")
+    assert web.canonical_ip("::") == .Some("0:0:0:0:0:0:0:0")
+    assert web.canonical_ip("::1") == .Some("0:0:0:0:0:0:0:1")
+    assert web.canonical_ip("2001:0DB8:0000::0001") == .Some("2001:db8:0:0:0:0:0:1")
+    assert web.canonical_ip("2001:db8:0:0:0:0:0:1") == .Some("2001:db8:0:0:0:0:0:1")
+    assert web.canonical_ip("1:2:3:4:5:6:7::") == .Some("1:2:3:4:5:6:7:0")
+    assert web.canonical_ip("::ffff:203.0.113.7") == .Some("203.0.113.7")
+    assert web.canonical_ip("::FFFF:cb00:7107") == .Some("203.0.113.7")
+    assert web.canonical_ip("64:ff9b::1.2.3.4") == .Some("64:ff9b:0:0:0:0:102:304")
+}
+
+test "whatever the text, an address comes back in one spelling or not at all" (seed: u64, mut t: std.Tape) {
+    let pieces = ["1", "0", "255", "256", ".", ":", "::", "f", "ffff", "g", "%", " ", "[", "]", "01"]
+    let s = ""
+    for _ in 0u64..t.pick(16) { s.push(pieces[t.pick(pieces.len())]) }
+    let stable = match web.canonical_ip(s) {
+        .Some(c) => web.canonical_ip(c) == .Some(c.clone()) && !c.contains(" ") && !c.contains("::") && !c.contains("%"),
+        .None => true,
+    }
+    assert stable
+}

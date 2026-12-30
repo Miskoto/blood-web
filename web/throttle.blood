@@ -3,7 +3,8 @@ namespace web
 
 /// A rate limit shared by every request that holds it. Like the `std.sync.Shared` inside it,
 /// it is linear: hand another holder `t.share()`, which counts against the same keys, and end
-/// each one with `release`. An `http.App` layer can keep one in a `let`.
+/// each one with `release`. An `http.App` layer keeps one as `let t: web.Throttle = move given`
+/// with `defer web.Throttle.release(move t)`.
 pub struct Throttle {
     priv lim: std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>>
 }
