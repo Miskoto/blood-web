@@ -1,0 +1,116 @@
+/// Mail from a site: letters from templates, links that point only at the site, and sending
+/// through blood-smtp.
+namespace web
+
+/// How a site sends mail. Make it once at start-up, from configuration, not from a request.
+pub struct Mailer {
+    /// Who letters come from.
+    pub from: smtp.Address
+    /// The site's own address, such as `https://example.com`: a scheme and a host, nothing
+    /// else. Every link in a letter is built on it and never on a request's `Host`, which an
+    /// attacker chooses. That is how password-reset links get pointed at another site.
+    pub base_url: str
+    /// Where to deliver, and how to log in. See blood-smtp.
+    pub server: smtp.net.Server
+    pub config: smtp.Config
+}
+
+/// Why a letter could not be made.
+@derive(Show)
+pub enum MailError {
+    /// No template of that name.
+    NoTemplate { name: str }
+    /// A template that did not render (a limit was reached, say).
+    Template { name: str, error: mustache.Error }
+    /// A message blood-smtp refuses: a line break in the subject, a bad address.
+    Message { error: smtp.Error }
+    /// No random bytes for the message id.
+    NoRandom
+}
+
+/// `base_url` followed by `path`, or `None` if `path` is not a path on this site (see
+/// `is_local_path`) or `base_url` is not just `http(s)://host[:port]`.
+pub fn Mailer.link(m: Mailer, path: str) -> Option<str> {
+    if !is_local_path(path) { return .None }
+    let base = base_origin(m.base_url)?
+    .Some("${base}${path}")
+}
+
+/// A letter to `to` from the templates `<template>.txt` (required) and `<template>.html` (if
+/// there is one) in `views`, with `data`. In the HTML part `{{x}}` is escaped as on a page; the
+/// text part is plain text, so it comes out as it is. A line break in `subject` or a bad
+/// address fails here, before anything is sent.
+pub fn Mailer.letter(m: Mailer, views: Views, template: str, data: std.json.Value, to: smtp.Address, subject: str) -> smtp.Message needs { std.sys.Random, std.sys.Clock } fails { MailError } {
+    let text = plain_text(render_part(views, "${template}.txt", data)?)
+    let html_name = "${template}.html"
+    let html = if views.has(html_name) { render_part(views, html_name, data)? } else { "" }
+    let .Ok(raw) = try std.sys.Random.bytes(12) else { fail MailError.NoRandom }
+    let id = ""
+    std.enc.push_hex(mut id, raw.view_of(), 12)
+    let msg = smtp.Message {
+        from: smtp.Address.named(m.from.name, m.from.email),
+        to: [smtp.Address.named(to.name, to.email)],
+        subject: subject.clone(),
+        text,
+        html,
+        date: (std.time.wall_ns() / 1000000000).to_u64(),
+        id,
+    }
+    let checked = try msg.render()
+    if checked is .Err(e) { fail MailError.Message { error: e } }
+    msg
+}
+
+/// One template rendered, its failures as `MailError`.
+priv fn render_part(views: Views, name: str, data: std.json.Value) -> str fails { MailError } {
+    try { views.render(name, data)? } catch {
+        std.NotFound => fail MailError.NoTemplate { name: name.clone() },
+        e => fail MailError.Template { name: name.clone(), error: e },
+    }
+}
+
+/// Sends `msg` through the mailer's server. One deadline covers the whole delivery
+/// (`server.timeout_ms`, 30 s by default), and it runs in the calling handler, so a slow
+/// server holds up that request.
+pub fn Mailer.send(m: Mailer, msg: smtp.Message) -> smtp.Report needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { smtp.Error } {
+    let env = smtp.Envelope.from_message(msg)?
+    smtp.net.send(m.server, m.config, env)?
+}
+
+/// `http://host[:port]` or `https://host[:port]` without a trailing `/`, or `None`.
+priv fn base_origin(u: str) -> Option<str> {
+    let start = if u.starts_with("https://") { 8u64 } else if u.starts_with("http://") { 7u64 } else { return .None }
+    let end = u.len()
+    if end > start && u.byte(end - 1) == '/' { end = end - 1 }
+    if end == start { return .None }
+    for i in start..end {
+        let c = u.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':'
+        if !ok { return .None }
+    }
+    .Some(u[0..end].clone())
+}
+
+/// `s` with the five entities `mustache.push_escaped` writes turned back into characters, in
+/// one pass, so a text letter shows `&` and `<` as they are.
+priv fn plain_text(s: str) -> str {
+    let out = ""
+    let run = 0u64
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == '&' {
+            let rest = s[i..s.len()]
+            let (len, ch) = if rest.starts_with("&amp;") { (5u64, "&") } else if rest.starts_with("&lt;") { (4u64, "<") } else if rest.starts_with("&gt;") { (4u64, ">") } else if rest.starts_with("&quot;") { (6u64, "\"") } else if rest.starts_with("&#39;") { (5u64, "'") } else { (0u64, "") }
+            if len > 0 {
+                out.push(s[run..i])
+                out.push(ch)
+                i = i + len
+                run = i
+                continue
+            }
+        }
+        i = i + 1
+    }
+    out.push(s[run..s.len()])
+    out
+}

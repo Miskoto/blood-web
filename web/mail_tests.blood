@@ -1,0 +1,147 @@
+/// Letters, links in them, sending, and link tokens.
+namespace web.mail
+
+priv fn mailer() -> web.Mailer {
+    web.Mailer {
+        from: smtp.Address.named("Shop", "shop@example.com"),
+        base_url: "https://example.com/",
+        server: smtp.net.Server { host: "127.0.0.1", port: 1, timeout_ms: 3000 },
+        config: smtp.Config { helo_name: "example.com", tls: .Plaintext },
+    }
+}
+
+priv fn views() -> web.Views {
+    let .Ok(v) = try web.Views.new([
+        ("reset.txt", "Hi {{name}}, open {{link}}"),
+        ("reset.html", "<p>Hi {{name}}</p><a href=\"{{link}}\">reset</a>"),
+        ("note.txt", "{{x}}"),
+    ]) else {
+        assert false
+        return views()
+    }
+    v
+}
+
+priv fn data(name: str, link: str) -> std.json.Value {
+    std.json.Value.parse("{\"name\": ${std.json.encode(name)}, \"link\": ${std.json.encode(link)}, \"x\": ${std.json.encode(name)}}") ?? std.json.Value.Null
+}
+
+test "a letter has a plain text part and an escaped HTML part" {
+    provide { std.sys.Host } {
+        let m = mailer()
+        let link = m.link("/reset?t=1.ab") ?? ""
+        assert link == "https://example.com/reset?t=1.ab"
+        let l = m.letter(views(), "reset", data("Ann & <Bob> 'x' \"y\"", link), smtp.Address.new("ann@example.org"), "Сброс пароля")?
+        assert l.text == "Hi Ann & <Bob> 'x' \"y\", open https://example.com/reset?t=1.ab"
+        assert l.html == "<p>Hi Ann &amp; &lt;Bob&gt; &#39;x&#39; &quot;y&quot;</p><a href=\"https://example.com/reset?t=1.ab\">reset</a>"
+        assert l.to.len() == 1 && l.to[0].email == "ann@example.org"
+        assert l.from.email == "shop@example.com"
+        assert l.id.len() == 24 && l.date > 0
+        let again = m.letter(views(), "reset", data("Ann", link), smtp.Address.new("ann@example.org"), "x")?
+        assert again.id != l.id
+        // Without an .html template there is only the text part.
+        let n = m.letter(views(), "note", data("a &amp; b", ""), smtp.Address.new("ann@example.org"), "x")?
+        assert n.text == "a &amp; b" && n.html.is_empty()
+    }
+}
+
+test "a letter that could inject headers, or has no template, fails before sending" {
+    provide { std.sys.Host } {
+        let m = mailer()
+        let bad_subject = try m.letter(views(), "reset", data("a", ""), smtp.Address.new("ann@example.org"), "Hi\r\nBcc: all@example.org")
+        assert bad_subject is .Err(_)
+        let bad_to = try m.letter(views(), "reset", data("a", ""), smtp.Address.new("ann@example.org>\r\nRCPT TO:<x@y"), "Hi")
+        assert bad_to is .Err(_)
+        let missing = try m.letter(views(), "nothing", data("a", ""), smtp.Address.new("ann@example.org"), "Hi")
+        assert missing is .Err(_)
+    }
+}
+
+test "links in letters point only at the site" {
+    let m = mailer()
+    assert m.link("/") == .Some("https://example.com/")
+    for p in ["//evil.example/reset", "https://evil.example", "/\\evil.example", "reset", "", "javascript:alert(1)", "/a\r\nb"] {
+        assert m.link(p).is_none()
+    }
+    for base in ["", "example.com", "javascript:alert(1)", "https://", "https://evil.example@example.com", "https://example.com/path", "https://example.com?x", "https://exa mple.com"] {
+        let other = mailer()
+        other.base_url = base.clone()
+        assert other.link("/reset").is_none()
+    }
+    let port = mailer()
+    port.base_url = "http://localhost:8080"
+    assert port.link("/x") == .Some("http://localhost:8080/x")
+}
+
+test "whatever the data, the text part shows it as it is" (seed: u64, mut t: std.Tape) {
+    let pieces = ["&", "<", ">", "\"", "'", "amp;", "lt;", "&#39", "#39;", "a", " ", "ф", "&amp;"]
+    let s = ""
+    for _ in 0u64..t.pick(12) { s.push(pieces[t.pick(pieces.len())]) }
+    let text = provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let r = try mailer().letter(views(), "note", data(s, ""), smtp.Address.new("ann@example.org"), "x")
+        match r {
+            .Ok(l) => l.text.clone(),
+            .Err(_) => "letter failed",
+        }
+    }
+    assert text == s
+}
+
+test "a server that cannot be reached is an error, not a trap" {
+    provide { std.sys.Host } {
+        let m = mailer()
+        let l = m.letter(views(), "reset", data("a", ""), smtp.Address.new("ann@example.org"), "Hi")?
+        let r = try m.send(l)
+        assert r is .Err(_)
+    }
+}
+
+priv fn tokens(fill: u8) -> web.Tokens {
+    let s: Vec<u8> = []
+    for _ in 0u64..32 { s.push(fill) }
+    let .Ok(t) = try web.Tokens.new(s.view_of()) else {
+        assert false
+        return tokens(fill)
+    }
+    t
+}
+
+test "a link token works for its purpose, user and state, once, until it expires" {
+    let t = tokens(7)
+    let tok = t.make(web.TokenScope { purpose: "reset", subject: "42", state: "$$argon2id$$old-hash" }, 1000, 3600)
+    for i in 0..tok.len() {
+        let c = tok.byte(i)
+        assert (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == '.'
+    }
+    assert !tok.contains("argon")
+    assert t.check(tok, web.TokenScope { purpose: "reset", subject: "42", state: "$$argon2id$$old-hash" }, 1000)
+    assert t.check(tok, web.TokenScope { purpose: "reset", subject: "42", state: "$$argon2id$$old-hash" }, 4599)
+    // Expired.
+    assert !t.check(tok, web.TokenScope { purpose: "reset", subject: "42", state: "$$argon2id$$old-hash" }, 4600)
+    // Used: the password changed, so the same token is void.
+    assert !t.check(tok, web.TokenScope { purpose: "reset", subject: "42", state: "$$argon2id$$new-hash" }, 1000)
+    // Another purpose, another user, another secret.
+    assert !t.check(tok, web.TokenScope { purpose: "confirm", subject: "42", state: "$$argon2id$$old-hash" }, 1000)
+    assert !t.check(tok, web.TokenScope { purpose: "reset", subject: "43", state: "$$argon2id$$old-hash" }, 1000)
+    assert !tokens(8).check(tok, web.TokenScope { purpose: "reset", subject: "42", state: "$$argon2id$$old-hash" }, 1000)
+    // Fields cannot slide into each other.
+    let a = t.make(web.TokenScope { purpose: "re", subject: "set42", state: "s" }, 1000, 3600)
+    assert !t.check(a, web.TokenScope { purpose: "res", subject: "et42", state: "s" }, 1000)
+    // A later time written into the token breaks the signature.
+    let dot = tok.find(".") ?? 0
+    let later = "99999999${tok[dot..tok.len()]}"
+    assert !t.check(later, web.TokenScope { purpose: "reset", subject: "42", state: "$$argon2id$$old-hash" }, 1000)
+    for junk in ["", ".", "1000.", "x.y", "1000.zz", "-5.00", tok[0..tok.len() - 1].clone()] {
+        assert !t.check(junk, web.TokenScope { purpose: "reset", subject: "42", state: "$$argon2id$$old-hash" }, 1000)
+    }
+    let short: Vec<u8> = [1, 2]
+    let weak = try web.Tokens.new(short.view_of())
+    assert weak is .Err(_)
+}
+
+test "no token, however built, is taken or traps" (seed: u64, mut t: std.Tape) {
+    let pieces = ["0", "9", "a", "f", ".", "-", "99999999999", "z", "", "1000."]
+    let tok = ""
+    for _ in 0u64..t.pick(20) { tok.push(pieces[t.pick(pieces.len())]) }
+    assert !tokens(7).check(tok, web.TokenScope { purpose: "reset", subject: "42", state: "s" }, 0)
+}

@@ -16,6 +16,11 @@ pub enum ViewError {
     Parse { name: str, error: mustache.Error }
 }
 
+/// Is there a template called `name`.
+pub fn Views.has(v: Views, name: str) -> bool {
+    v.templates.contains_str(name)
+}
+
 /// Compiles every `(name, source)` pair. A name given twice or a template that does not parse
 /// fails here, at start-up, not on the first request that needs it.
 pub fn Views.new(files: [(str, str)]) -> Views fails { ViewError } {

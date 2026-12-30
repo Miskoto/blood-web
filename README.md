@@ -11,9 +11,10 @@ The pieces a web app needs on top of [Blood](https://github.com/anomalyco/blood)
 - security headers;
 - static files that cannot leave their folder;
 - sessions in signed cookies, password hashing, rate limits;
-- an allow-list of host names and redirects that stay on the site.
+- an allow-list of host names and redirects that stay on the site;
+- mail from templates, with links that point only at the site and one-time tokens for them.
 
-It builds on three libraries, [blood-jsonschema](https://github.com/Miskoto/blood-jsonschema), [blood-multipart](https://github.com/Miskoto/blood-multipart) and [blood-mustache](https://github.com/Miskoto/blood-mustache), and on Blood's own `ratelimit` and Argon2.
+It builds on three libraries, [blood-jsonschema](https://github.com/Miskoto/blood-jsonschema), [blood-multipart](https://github.com/Miskoto/blood-multipart) and [blood-mustache](https://github.com/Miskoto/blood-mustache), on [blood-smtp](https://github.com/Miskoto/blood-smtp) for mail, and on Blood's own `ratelimit` and Argon2.
 
 The idea: the rules for a request live in a schema and a template, which a person or an AI can write and read. The handler only sees requests that already passed every check, and every refusal is an answer ready to send.
 
@@ -26,7 +27,7 @@ Package {
     name: "app"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
-        Dep { name: "web", source: .Git { url: "https://github.com/Miskoto/blood-web.git", tag: "v0.1.1", path: "web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web", source: .Git { url: "https://github.com/Miskoto/blood-web.git", tag: "v0.1.2", path: "web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jsonschema", source: .Git { url: "https://github.com/Miskoto/blood-jsonschema.git", tag: "v0.1.0", path: "jsonschema" }, caps: [] }
     ]
@@ -38,7 +39,12 @@ Package {
 }
 ```
 
-Then run `blood pkg lock`. The `grants` give Blood's `schedule`, `tls` and `tls.io` the access `http` needs. Add `multipart` and `mustache` the same way if you call them directly.
+Then run `blood pkg lock`. The `grants` give Blood's `schedule`, `tls` and `tls.io` the access `http` needs. Add `multipart` and `mustache` the same way if you call them directly. For mail, add blood-smtp too:
+
+```blood
+        Dep { name: "smtp", source: .Git { url: "https://github.com/Miskoto/blood-smtp.git", tag: "v0.1.0", path: "smtp" }, caps: [] }
+        Dep { name: "smtp.net", source: .Git { url: "https://github.com/Miskoto/blood-smtp.git", tag: "v0.1.0", path: "smtp/net" }, caps: [.Clock, .Fs, .Net, .Random] }
+```
 
 ## A handler
 
@@ -82,6 +88,32 @@ Content-Type: application/problem+json
 
 [`example/`](example) is a whole site with a page, a form that takes a file and a JSON API: `blood run example.main`, then open http://localhost:8080/.
 
+## A letter with a reset link
+
+```blood
+fn mailer() -> web.Mailer needs { std.sys.Env } {
+    web.Mailer {
+        from: smtp.Address.named("Shop", "shop@example.com"),
+        base_url: "https://shop.example.com",                  // links are built on this, never on Host
+        server: smtp.net.Server { host: "smtp.example.com" },  // 587, STARTTLS
+        config: smtp.Config {
+            helo_name: "shop.example.com",
+            auth: .Some(smtp.Credentials { user: "shop@example.com", password: std.sys.Env.var("SMTP_PASSWORD") ?? "" }),
+        },
+    }
+}
+
+/// `views` holds `reset.txt` and `reset.html`: `Reset your password: {{link}}`.
+fn reset_letter(mailer: web.Mailer, views: web.Views, tokens: web.Tokens, user_id: str, email: str, password_hash: str, now_secs: i64) -> smtp.Message needs { std.sys.Random, std.sys.Clock } fails { web.MailError } {
+    let scope = web.TokenScope { purpose: "reset", subject: user_id.clone(), state: password_hash.clone() }
+    let link = mailer.link("/reset/${user_id}/${tokens.make(scope, now_secs)}") ?? ""
+    let data = std.json.Value.parse("{\"link\": ${std.json.encode(link)}}") ?? std.json.Value.Null
+    mailer.letter(views, "reset", data, smtp.Address.new(email), "Password reset")?
+}
+```
+
+Send it with `mailer.send(letter)?`. When the link is opened, `tokens.check(token, scope, now_secs)` with the user's current password hash says whether it may still be used. After the password changes it may not.
+
 ## API
 
 | | |
@@ -105,6 +137,11 @@ Content-Type: application/problem+json
 | `hash_password(password) -> str` | Argon2id with a random salt, as a PHC string. Store this. |
 | `verify_password(password, stored) -> bool` / `needs_rehash(stored)` | Checks in constant time; tells when a stored hash is cheaper than today's cost. |
 | `Throttle.per_minute(n, burst)` / `throttle.check(key, now_ns) -> Option<http.Response>` | A rate limit per key (an account, a token); a `429` with `Retry-After` when it is spent. |
+| `Mailer { from, base_url, server, config }` | How the site sends mail. `base_url` (`https://example.com`) is the only base for links in letters. |
+| `mailer.letter(views, template, data, to, subject) -> smtp.Message` | A letter from `<template>.txt` and, if there is one, `<template>.html`. Fails with `MailError` before anything is sent. |
+| `mailer.link(path) -> Option<str>` | `base_url` + `path`, if `path` is a path on this site. |
+| `mailer.send(message) -> smtp.Report` | Delivers through blood-smtp: TLS before any password, one deadline. |
+| `Tokens.new(secret)`, `tokens.make(TokenScope { purpose, subject, state }, now_secs, max_age_secs = 3600) -> str`, `tokens.check(token, scope, now_secs) -> bool` | Signed one-time tokens for links in letters: reset a password, confirm an address. |
 | `cross_origin_refusal(req, policy) -> Option<http.Response>` | The cross-origin check alone. |
 | `secure(response) -> http.Response` | Adds the security headers the response does not set itself. |
 | `problem(status, detail) -> http.Response` | An RFC 9457 `application/problem+json` answer. |
@@ -154,6 +191,9 @@ Content-Type: application/problem+json
 - **Passwords are hashed with Argon2id** at the cost OWASP recommends (19 MiB, 2 passes). Passwords over 1 KiB are refused, so a login form cannot be used to tie up the server. A stored hash is read with its cost bounded, so someone who can edit the user table cannot make every login hash a gigabyte.
 - **Rate limits per key** stop password guessing and floods. At most 100,000 keys are tracked by default, so a stream of new keys cannot fill memory.
 - **Only your host names, only your redirects.** With `OriginPolicy.hosts` set, a request for any other `Host` is refused, as Django's `ALLOWED_HOSTS` does: a link built from `Host`, in a password-reset mail for instance, cannot be pointed at another site. `redirect` sends `//evil.example`, `/\evil.example`, `https://...`, `javascript:` and anything with a control byte to the fallback, as Django's `url_has_allowed_host_and_scheme` does.
+- **Links in letters cannot be pointed elsewhere.** A password-reset link built from the request's `Host` goes wherever an attacker's `Host` says, and the victim's token goes with it. Links come from `Mailer.base_url` only, which must be just `http(s)://host[:port]`, and `link` takes only a path on the site.
+- **Link tokens work once.** `tokens.make(TokenScope { purpose: "reset", subject: user_id, state: password_hash }, now)` signs the purpose, the user, the expiry and the state that using the token changes. Once the password changes, the same token no longer checks, as with Django's password-reset tokens. A token made for one purpose does not work for another, the state never appears in it, and every field is length-prefixed so none can slide into the next.
+- **Letters cannot inject headers.** blood-smtp refuses line breaks in subjects and names and anything but a plain address, and `letter` checks the whole message before it returns. The HTML part is escaped like a page; the text part shows data as it is.
 - **Pages are escaped.** `{{x}}` is safe in text and in attributes quoted either way. Every render has limits on output size and work, so neither a template nor request data can make one run for ever.
 - **A schema rules the body.** The validator never fetches anything, runs every pattern in linear time and fails closed at its depth and step limits. It compares numbers exactly.
 - **Uploads have limits:** 10 MiB a file and 32 MiB a body by default. The server's own body limit applies first. Ambiguous bodies are refused, and so are file names that disagree.
@@ -163,7 +203,7 @@ Content-Type: application/problem+json
 
 ```sh
 blood pkg lock
-blood test web         # 25 tests, end to end through http.call, no socket; native (needs LLVM on PATH)
+blood test web         # 32 tests, end to end through http.call, no socket; native (needs LLVM on PATH)
 blood test example     # the example site
 ```
 
@@ -181,9 +221,11 @@ Not from a list of holes. Each part copies what an established framework does by
 | Security headers | helmet (Express), Django `SecurityMiddleware` |
 | Signed cookie sessions | Rails and Flask cookie sessions, the `__Host-` prefix of RFC 6265bis |
 | Passwords | OWASP Password Storage Cheat Sheet (Argon2id) |
+| Reset and confirmation tokens | Django `PasswordResetTokenGenerator` |
+| Links in mail from configuration, not `Host` | Django `SITE_URL` practice, the password-reset poisoning reports |
 | Problem answers | RFC 9457 |
 
-Not yet: sending mail (blood-smtp is published, wiring it in is next), sessions stored on the server (to end a stolen one at once), and streaming uploads past the server's body limit. Client addresses: Blood's `http` does not yet hand a handler the peer address, so a per-address limit needs a proxy you trust to pass it in a header.
+Not yet: sending mail in the background (`send` runs in the handler, so a slow mail server holds that request up to `server.timeout_ms`), sessions stored on the server (to end a stolen one at once), and streaming uploads past the server's body limit. Client addresses: Blood's `http` does not yet hand a handler the peer address, so a per-address limit needs a proxy you trust to pass it in a header.
 
 ## License
 

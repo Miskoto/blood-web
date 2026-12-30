@@ -1,15 +1,17 @@
 /// `web`: the pieces a web app needs on top of Blood's `http`, safe by default: JSON bodies
 /// checked against a JSON Schema, file uploads, HTML pages from Mustache templates, CSRF
-/// protection, security headers, sessions, password hashing and rate limits.
+/// protection, security headers, sessions, password hashing, rate limits and mail.
 Package {
     name: "web"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "ratelimit", source: .Blood, caps: [] }
         Dep { name: "jsonschema", source: .Git { url: "https://github.com/Miskoto/blood-jsonschema.git", tag: "v0.1.0", path: "jsonschema" }, caps: [] }
         Dep { name: "multipart", source: .Git { url: "https://github.com/Miskoto/blood-multipart.git", tag: "v0.1.0", path: "multipart" }, caps: [] }
+        Dep { name: "smtp", source: .Git { url: "https://github.com/Miskoto/blood-smtp.git", tag: "v0.1.0", path: "smtp" }, caps: [] }
+        Dep { name: "smtp.net", source: .Git { url: "https://github.com/Miskoto/blood-smtp.git", tag: "v0.1.0", path: "smtp/net" }, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "mustache", source: .Git { url: "https://github.com/Miskoto/blood-mustache.git", tag: "v0.1.0", path: "mustache" }, caps: [] }
     ]
 }

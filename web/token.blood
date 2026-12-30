@@ -1,0 +1,68 @@
+/// Signed tokens for links in letters: reset a password, confirm an address.
+namespace web
+
+/// Makes and checks link tokens. Make it once with `Tokens.new`.
+pub struct Tokens {
+    priv secret: Vec<u8>
+}
+
+/// What a token is for. `state` is what using the token changes, such as the user's password
+/// hash for a reset or the address for a confirmation: once it changes the token is void, so
+/// each one works once, as Django's password-reset tokens do. Nothing of it appears in the token.
+pub struct TokenScope {
+    /// `"reset"`, `"confirm"`: a token made for one purpose does not work for another.
+    pub purpose: str
+    /// Whose it is, such as a user id.
+    pub subject: str
+    pub state: str = ""
+}
+
+priv const TOKEN_CONTEXT: str = "blood-web link token v1"
+
+/// Tokens signed with `secret`: at least 32 random bytes kept out of the code, and not the
+/// session secret. Changing it voids every token handed out.
+pub fn Tokens.new(secret: [u8]) -> Tokens fails { WeakSecret } {
+    if secret.len() < 32 { fail WeakSecret {} }
+    let key: Vec<u8> = []
+    for b in secret { key.push(b) }
+    Tokens { secret: key }
+}
+
+/// A token for `scope`, valid for `max_age_secs` from `now_secs`. It is `[0-9a-f.]`, safe in
+/// a URL.
+pub fn Tokens.make(t: Tokens, scope: TokenScope, now_secs: i64, max_age_secs: u64 = 3600) -> str {
+    let expires = now_secs + max_age_secs.to_i64()
+    let out = "${expires}."
+    out.push(sign_token(t, scope, expires))
+    out
+}
+
+/// Was `token` made for `scope`, with its state unchanged, and is it before its time. A token
+/// made for another purpose, user, secret or state, a damaged one and an expired one all say no.
+pub fn Tokens.check(t: Tokens, token: str, scope: TokenScope, now_secs: i64) -> bool {
+    let .Ok(dot) = try token.find(".") else { return false }
+    let .Some(expires) = parse_i64(token[0..dot]) else { return false }
+    if now_secs >= expires { return false }
+    let want = sign_token(t, scope, expires)
+    let got = token[dot + 1..token.len()]
+    if got.len() != want.len() { return false }
+    let a: [u8] = got
+    let b: [u8] = want
+    std.crypto.ct_eq(a, b)
+}
+
+/// The hex keyed BLAKE3 over every field, each prefixed with its length so no two different
+/// field lists sign the same bytes.
+priv fn sign_token(t: Tokens, scope: TokenScope, expires: i64) -> str {
+    let purpose = scope.purpose.clone()
+    let subject = scope.subject.clone()
+    let state = scope.state.clone()
+    let key: [u8; 32] = std.hash.blake3_derive_key(TOKEN_CONTEXT, t.secret.view_of())
+    defer std.mem.volatile_zero(mut key)
+    let msg = "${purpose.len()}:${purpose}${subject.len()}:${subject}${state.len()}:${state}${expires}"
+    let raw: [u8] = msg
+    let tag: [u8; 32] = std.hash.blake3_keyed(key, raw)
+    let out = ""
+    std.enc.push_hex(mut out, tag, 32u64)
+    out
+}

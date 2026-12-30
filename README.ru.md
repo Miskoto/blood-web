@@ -11,9 +11,10 @@
 - заголовки безопасности;
 - статические файлы, которые не выпускают за пределы своей папки;
 - сессии в подписанных cookie, хэширование паролей, лимиты частоты запросов;
-- белый список имён хоста и редиректы, которые не уводят с сайта.
+- белый список имён хоста и редиректы, которые не уводят с сайта;
+- письма из шаблонов, со ссылками только на свой сайт и одноразовыми токенами для них.
 
-Набор стоит на трёх библиотеках, [blood-jsonschema](https://github.com/Miskoto/blood-jsonschema), [blood-multipart](https://github.com/Miskoto/blood-multipart) и [blood-mustache](https://github.com/Miskoto/blood-mustache), а также на `ratelimit` и Argon2 из самого Blood.
+Набор стоит на трёх библиотеках, [blood-jsonschema](https://github.com/Miskoto/blood-jsonschema), [blood-multipart](https://github.com/Miskoto/blood-multipart) и [blood-mustache](https://github.com/Miskoto/blood-mustache), на [blood-smtp](https://github.com/Miskoto/blood-smtp) для почты, а также на `ratelimit` и Argon2 из самого Blood.
 
 Идея такая: правила для запроса живут в схеме и шаблоне, которые может написать и прочитать человек или ИИ. Обработчик видит только запросы, прошедшие все проверки, а каждый отказ — уже готовый ответ.
 
@@ -26,7 +27,7 @@ Package {
     name: "app"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
-        Dep { name: "web", source: .Git { url: "https://github.com/Miskoto/blood-web.git", tag: "v0.1.1", path: "web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web", source: .Git { url: "https://github.com/Miskoto/blood-web.git", tag: "v0.1.2", path: "web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jsonschema", source: .Git { url: "https://github.com/Miskoto/blood-jsonschema.git", tag: "v0.1.0", path: "jsonschema" }, caps: [] }
     ]
@@ -38,7 +39,12 @@ Package {
 }
 ```
 
-Затем выполните `blood pkg lock`. `grants` дают пакетам Blood `schedule`, `tls` и `tls.io` тот доступ, который нужен `http`. `multipart` и `mustache` подключайте так же, если вызываете их напрямую.
+Затем выполните `blood pkg lock`. `grants` дают пакетам Blood `schedule`, `tls` и `tls.io` тот доступ, который нужен `http`. `multipart` и `mustache` подключайте так же, если вызываете их напрямую. Для почты добавьте ещё blood-smtp:
+
+```blood
+        Dep { name: "smtp", source: .Git { url: "https://github.com/Miskoto/blood-smtp.git", tag: "v0.1.0", path: "smtp" }, caps: [] }
+        Dep { name: "smtp.net", source: .Git { url: "https://github.com/Miskoto/blood-smtp.git", tag: "v0.1.0", path: "smtp/net" }, caps: [.Clock, .Fs, .Net, .Random] }
+```
 
 ## Обработчик
 
@@ -82,6 +88,32 @@ Content-Type: application/problem+json
 
 В [`example/`](example) — целый сайт: страница, форма с загрузкой файла и JSON API. Запуск: `blood run example.main`, затем откройте http://localhost:8080/.
 
+## Письмо со ссылкой для сброса пароля
+
+```blood
+fn mailer() -> web.Mailer needs { std.sys.Env } {
+    web.Mailer {
+        from: smtp.Address.named("Shop", "shop@example.com"),
+        base_url: "https://shop.example.com",                  // ссылки строятся отсюда, а не из Host
+        server: smtp.net.Server { host: "smtp.example.com" },  // 587, STARTTLS
+        config: smtp.Config {
+            helo_name: "shop.example.com",
+            auth: .Some(smtp.Credentials { user: "shop@example.com", password: std.sys.Env.var("SMTP_PASSWORD") ?? "" }),
+        },
+    }
+}
+
+/// В `views` есть `reset.txt` и `reset.html`: `Reset your password: {{link}}`.
+fn reset_letter(mailer: web.Mailer, views: web.Views, tokens: web.Tokens, user_id: str, email: str, password_hash: str, now_secs: i64) -> smtp.Message needs { std.sys.Random, std.sys.Clock } fails { web.MailError } {
+    let scope = web.TokenScope { purpose: "reset", subject: user_id.clone(), state: password_hash.clone() }
+    let link = mailer.link("/reset/${user_id}/${tokens.make(scope, now_secs)}") ?? ""
+    let data = std.json.Value.parse("{\"link\": ${std.json.encode(link)}}") ?? std.json.Value.Null
+    mailer.letter(views, "reset", data, smtp.Address.new(email), "Password reset")?
+}
+```
+
+Отправка — `mailer.send(letter)?`. Когда ссылку открывают, `tokens.check(token, scope, now_secs)` с текущим хэшем пароля пользователя говорит, годится ли она ещё. После смены пароля — уже нет.
+
 ## API
 
 | | |
@@ -105,6 +137,11 @@ Content-Type: application/problem+json
 | `hash_password(password) -> str` | Argon2id со случайной солью, строка в формате PHC. Хранить нужно её. |
 | `verify_password(password, stored) -> bool` / `needs_rehash(stored)` | Проверка за постоянное время; признак того, что сохранённый хэш дешевле нынешней стоимости. |
 | `Throttle.per_minute(n, burst)` / `throttle.check(key, now_ns) -> Option<http.Response>` | Лимит частоты на ключ (аккаунт, токен); `429` с `Retry-After`, когда лимит исчерпан. |
+| `Mailer { from, base_url, server, config }` | Как сайт отправляет почту. `base_url` (`https://example.com`) — единственная основа для ссылок в письмах. |
+| `mailer.letter(views, template, data, to, subject) -> smtp.Message` | Письмо из `<template>.txt` и, если есть, `<template>.html`. Падает с `MailError` до какой-либо отправки. |
+| `mailer.link(path) -> Option<str>` | `base_url` + `path`, если `path` — путь на этом сайте. |
+| `mailer.send(message) -> smtp.Report` | Доставка через blood-smtp: TLS до любого пароля, один общий таймаут. |
+| `Tokens.new(secret)`, `tokens.make(TokenScope { purpose, subject, state }, now_secs, max_age_secs = 3600) -> str`, `tokens.check(token, scope, now_secs) -> bool` | Подписанные одноразовые токены для ссылок в письмах: сброс пароля, подтверждение адреса. |
 | `cross_origin_refusal(req, policy) -> Option<http.Response>` | Только проверка источника. |
 | `secure(response) -> http.Response` | Добавляет заголовки безопасности, которых ответ не задал сам. |
 | `problem(status, detail) -> http.Response` | Ответ `application/problem+json` по RFC 9457. |
@@ -154,6 +191,9 @@ Content-Type: application/problem+json
 - **Пароли хэшируются Argon2id** со стоимостью, которую рекомендует OWASP (19 МиБ, 2 прохода). Пароли длиннее 1 КиБ отвергаются, чтобы формой входа нельзя было занять сервер. Сохранённый хэш читается с ограничением стоимости, так что тот, кто может править таблицу пользователей, не заставит каждый вход считать гигабайт.
 - **Лимиты частоты на ключ** останавливают подбор паролей и флуд. По умолчанию отслеживается не больше 100 000 ключей, так что поток новых ключей не забьёт память.
 - **Только ваши имена хоста, только ваши редиректы.** Если задан `OriginPolicy.hosts`, запрос с любым другим `Host` отвергается, как `ALLOWED_HOSTS` в Django: ссылку, собранную из `Host` (например, в письме для сброса пароля), нельзя направить на чужой сайт. `redirect` отправляет `//evil.example`, `/\evil.example`, `https://...`, `javascript:` и всё с управляющим байтом на запасной адрес, как `url_has_allowed_host_and_scheme` в Django.
+- **Ссылку в письме нельзя направить на чужой сайт.** Ссылка для сброса пароля, собранная из `Host` запроса, ведёт туда, куда укажет `Host` злоумышленника, и токен жертвы уходит вместе с ней. Ссылки строятся только из `Mailer.base_url`, а он должен быть ровно `http(s)://host[:port]`; `link` принимает только путь на этом сайте.
+- **Токен из ссылки работает один раз.** `tokens.make(TokenScope { purpose: "reset", subject: user_id, state: password_hash }, now)` подписывает назначение, пользователя, срок и состояние, которое меняется при использовании токена. После смены пароля тот же токен уже не проходит, как токены сброса пароля в Django. Токен для одного назначения не годится для другого, состояние в нём не видно, а каждое поле предварено длиной, чтобы одно не могло «перетечь» в другое.
+- **Письмо не может внедрить заголовки.** blood-smtp отвергает переводы строк в темах и именах и всё, кроме простого адреса, а `letter` проверяет письмо целиком, прежде чем вернуть его. HTML-часть экранируется как страница, текстовая показывает данные как есть.
 - **Страницы экранируются.** `{{x}}` безопасен в тексте и в атрибутах с любыми кавычками. У каждого вывода есть лимиты на размер результата и объём работы, поэтому ни шаблон, ни данные запроса не заставят его идти вечно.
 - **Тело подчиняется схеме.** Валидатор ничего не скачивает, выполняет любой шаблон за линейное время и на лимитах глубины и шагов отвечает «невалидно». Числа он сравнивает точно.
 - **У загрузок есть лимиты:** по умолчанию 10 МиБ на файл и 32 МиБ на тело. Сначала действует лимит тела самого сервера. Неоднозначные тела отвергаются, как и расходящиеся имена файла.
@@ -163,7 +203,7 @@ Content-Type: application/problem+json
 
 ```sh
 blood pkg lock
-blood test web         # 25 тестов, сквозных через http.call, без сокета; нативно (нужен LLVM в PATH)
+blood test web         # 32 теста, сквозных через http.call, без сокета; нативно (нужен LLVM в PATH)
 blood test example     # пример-сайт
 ```
 
@@ -181,9 +221,11 @@ blood test example     # пример-сайт
 | Заголовки безопасности | helmet (Express), Django `SecurityMiddleware` |
 | Сессии в подписанных cookie | сессии Rails и Flask, префикс `__Host-` из RFC 6265bis |
 | Пароли | OWASP Password Storage Cheat Sheet (Argon2id) |
+| Токены сброса и подтверждения | Django `PasswordResetTokenGenerator` |
+| Ссылки в письмах из настроек, а не из `Host` | практика Django с адресом сайта, отчёты о password-reset poisoning |
 | Ответы об ошибках | RFC 9457 |
 
-Пока нет: отправки почты (blood-smtp опубликован, подключить его — следующий шаг), сессий, хранящихся на сервере (чтобы украденную можно было завершить сразу), и потоковой загрузки больше лимита тела сервера. Адрес клиента: `http` из Blood пока не отдаёт обработчику адрес собеседника, поэтому для лимита по адресу нужен доверенный прокси, который передаст его в заголовке.
+Пока нет: отправки почты в фоне (`send` работает внутри обработчика, так что медленный почтовый сервер задерживает этот запрос на время до `server.timeout_ms`), сессий, хранящихся на сервере (чтобы украденную можно было завершить сразу), и потоковой загрузки больше лимита тела сервера. Адрес клиента: `http` из Blood пока не отдаёт обработчику адрес собеседника, поэтому для лимита по адресу нужен доверенный прокси, который передаст его в заголовке.
 
 ## Лицензия
 
