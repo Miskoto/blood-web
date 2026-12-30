@@ -5,12 +5,25 @@ namespace web
 /// them in `Origin`: `https://admin.example.com`.
 pub struct OriginPolicy {
     pub trusted: Vec<str> = []
+    /// The host names this site answers to, as `Host` sends them (`example.com`,
+    /// `example.com:8443`). When the list is not empty, any other `Host` answers `400`, as
+    /// Django's `ALLOWED_HOSTS` does: links an app builds from `Host` (a password reset mail,
+    /// say) cannot then be pointed at another site.
+    pub hosts: Vec<str> = []
 }
 
 /// What to answer before the handler runs, if anything: `404` or `405` for a request no route
 /// takes, then `403` for a cross-origin request that could change something (see
 /// `cross_origin_refusal`). `None` means go on.
 pub fn precheck(req: http.Request, policy: OriginPolicy = OriginPolicy {}) -> Option<http.Response> {
+    if !policy.hosts.is_empty() {
+        let host = req.header("host") ?? ""
+        let known = false
+        for h in policy.hosts {
+            if h.eq_ignore_ascii_case(host) { known = true }
+        }
+        if !known { return .Some(problem(400, "unknown host")) }
+    }
     if http.unmatched_response(req) is .Some(answer) { return .Some(secure(answer)) }
     cross_origin_refusal(req, policy)
 }
@@ -82,4 +95,30 @@ pub fn secure(move r: http.Response) -> http.Response {
 priv fn add_missing(move r: http.Response, name: str, value: str) -> http.Response {
     if r.header(name).is_some() { return r }
     r.with_added_header(name, value)
+}
+
+/// `r` with `Strict-Transport-Security`, so browsers use only HTTPS for this site from now on.
+/// Send it only from a site served over HTTPS; two years, subdomains included, by default.
+pub fn hsts(move r: http.Response, max_age_secs: u64 = 63072000) -> http.Response {
+    r.with_header("Strict-Transport-Security", "max-age=${max_age_secs}; includeSubDomains")
+}
+
+/// A `303` to `target` if it is a path on this site, otherwise to `fallback`. A `next=` or
+/// `return_to=` from a request goes through here, so it cannot send people to another site:
+/// `//evil.example`, `/\\evil.example`, `https://evil.example`, `javascript:` and anything with
+/// a control byte all go to `fallback`, as Django's `url_has_allowed_host_and_scheme` does.
+pub fn redirect(target: str, fallback: str = "/") -> http.Response {
+    let to = if is_local_path(target) { target.clone() } else { fallback.clone() }
+    secure(http.Response.empty(303).with_header("Location", to))
+}
+
+/// Is `t` a path on this site: it starts with one `/`, and neither `/` nor `\\` follows it.
+pub fn is_local_path(t: str) -> bool {
+    if t.is_empty() || t.byte(0) != '/' { return false }
+    if t.len() > 1 && (t.byte(1) == '/' || t.byte(1) == '\\') { return false }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < 0x20 || c == 0x7F || c == '\\' { return false }
+    }
+    true
 }

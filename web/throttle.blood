@@ -1,0 +1,50 @@
+/// Rate limits per key (an account, an API token, an address from a proxy you trust).
+namespace web
+
+/// A rate limit shared by every request that holds it. Like the `std.sync.Shared` inside it,
+/// it is linear: hand another holder `t.share()`, which counts against the same keys, and end
+/// each one with `release`. An `http.App` layer can keep one in a `let`.
+pub struct Throttle {
+    priv lim: std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>>
+}
+
+/// `per_minute` requests a minute for each key, with bursts of up to `burst`. At most
+/// `max_keys` keys are tracked at once (100,000 by default), so a flood of new keys cannot
+/// fill memory: the stalest are forgotten first.
+pub fn Throttle.per_minute(per_minute: u64, burst: u64, max_keys: u64 = 100000) -> Throttle fails { ratelimit.Error } {
+    let cfg = ratelimit.KeyedConfig { rate: ratelimit.Rate.per_minute(per_minute), burst, max_keys }
+    let lim = ratelimit.KeyedLimiter.new<str>(cfg)?
+    Throttle { lim: std.sync.Shared.new_mutex<ratelimit.KeyedLimiter<str>>(lim) }
+}
+
+/// Another handle on the same counts.
+pub fn Throttle.share(t: Throttle) -> Throttle {
+    Throttle { lim: std.sync.Shared.share(t.lim) }
+}
+
+/// Ends this handle; the counts go when the last one does.
+pub fn Throttle.release(move t: Throttle) {
+    std.sync.Shared.release_mutex(move t.lim)
+}
+
+/// `None` if `key` may go on at `now_ns` (`std.sys.Clock.now()`), or a `429` answer with
+/// `Retry-After` in seconds.
+pub fn Throttle.check(t: Throttle, key: str, now_ns: u64) -> Option<http.Response> {
+    let d: Option<ratelimit.Decision> = std.sync.Shared.with_mutex(t.lim, { mut l => try l.check(key.clone(), now_ns) })
+    match d {
+        .None => .Some(problem(429, "too many requests")),
+        .Some(decision) => answer_for(decision),
+    }
+}
+
+/// The answer for one decision of the limiter.
+priv fn answer_for(d: ratelimit.Decision) -> Option<http.Response> {
+    match d {
+        .Allowed => .None,
+        .Denied { retry_after_ns } => {
+            let secs = (retry_after_ns + 999999999) / 1000000000
+            .Some(problem(429, "too many requests").with_header("Retry-After", "${secs}"))
+        }
+        _ => .Some(problem(429, "too many requests")),
+    }
+}

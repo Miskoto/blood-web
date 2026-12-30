@@ -1,0 +1,196 @@
+/// Passwords, sessions, rate limits, allowed hosts, redirects and HSTS.
+namespace web.auth
+
+test "a password hash verifies its password and nothing else" {
+    provide { std.sys.Random.Live } {
+        let h = web.hash_password("correct horse battery staple")?
+        assert h.starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
+        assert web.verify_password("correct horse battery staple", h)
+        assert !web.verify_password("correct horse battery stapler", h)
+        assert !web.verify_password("", h)
+        let again = web.hash_password("correct horse battery staple")?
+        assert again != h
+        assert !web.needs_rehash(h)
+    }
+}
+
+test "a stored hash that was tampered with never matches" {
+    provide { std.sys.Random.Live } {
+        let h = web.hash_password("pw")?
+        let parts = h.split("$$")
+        // Another hash under the same salt and cost.
+        let forged = "$$argon2id$$v=19$$m=19456,t=2,p=1$$${parts[4]}$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        assert !web.verify_password("pw", forged)
+        // A cost too high to compute (a gigabyte a login) is refused, not run.
+        assert !web.verify_password("pw", "$$argon2id$$v=19$$m=1048576,t=2,p=1$$${parts[4]}$$${parts[5]}")
+        assert !web.verify_password("pw", "$$argon2id$$v=19$$m=19456,t=99,p=1$$${parts[4]}$$${parts[5]}")
+        // Another algorithm, another version, or junk.
+        assert !web.verify_password("pw", "$$argon2i$$v=19$$m=19456,t=2,p=1$$${parts[4]}$$${parts[5]}")
+        assert !web.verify_password("pw", "$$argon2id$$v=16$$m=19456,t=2,p=1$$${parts[4]}$$${parts[5]}")
+        assert !web.verify_password("pw", "pw")
+        assert !web.verify_password("pw", "")
+        // A cheaper old hash still verifies, and asks to be redone.
+        assert web.needs_rehash("$$argon2id$$v=19$$m=4096,t=1,p=1$$${parts[4]}$$${parts[5]}")
+        assert web.needs_rehash("junk")
+    }
+}
+
+/// A PHC string for `pw` at a cost of our choosing: one that does match.
+priv fn stored_at(pw: str, m: u32, t: u32) -> str {
+    let salt: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let .Ok(h) = try std.crypto.argon2id(pw, salt.view_of(), m, t, 1, 32) else { return "" }
+    let s64 = std.enc.base64_str(salt.view_of(), .StandardNoPad)
+    let h64 = std.enc.base64_str(h.view_of(), .StandardNoPad)
+    "$$argon2id$$v=19$$m=${m},t=${t},p=1$$${s64}$$${h64}"
+}
+
+test "a matching hash at a cost past the bounds is refused, not computed" {
+    // Within the bounds a hand-made hash verifies, so the refusals below are the bounds' doing.
+    assert web.verify_password("pw", stored_at("pw", 8, 1))
+    assert web.verify_password("pw", stored_at("pw", web.MAX_STORED_MEM_KIB, 1))
+    assert !web.verify_password("pw", stored_at("pw", web.MAX_STORED_MEM_KIB + 1, 1))
+    assert !web.verify_password("pw", stored_at("pw", 8, 17))
+}
+
+test "passwords past MAX_PASSWORD_BYTES are refused" {
+    provide { std.sys.Random.Live } {
+        let long = ""
+        for _ in 0u64..1025 { long.push("a") }
+        let r = try web.hash_password(long)
+        assert r is .Err(.TooLong)
+        let h = web.hash_password("a")?
+        assert !web.verify_password(long, h)
+    }
+}
+
+priv fn secret() -> Vec<u8> {
+    let s: Vec<u8> = []
+    for i in 0u64..32 { s.push((i * 7 + 3).to_u8()) }
+    s
+}
+
+priv fn sessions() -> web.Sessions {
+    let .Ok(s) = try web.Sessions.new(secret().view_of()) else {
+        assert false
+        return sessions()
+    }
+    s
+}
+
+priv layer Me(move s: web.Sessions, now: i64): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/me", 0)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        http.Response.text(200, s.read(req, now) ?? "-")
+    }
+}
+
+priv fn me(cookie_header: str, now: i64) -> str {
+    provide { Me(sessions(), now) } {
+        let r = http.call(.Get, "/me", cookie_header)
+        std.bytes.to_str(r.body.as_bytes()) ?? ""
+    }
+}
+
+/// The `name=value` part of a `Set-Cookie` value.
+priv fn pair(set_cookie: str) -> str {
+    let semi = set_cookie.find(";") ?? set_cookie.len()
+    set_cookie[0..semi].clone()
+}
+
+test "a session comes back, until it expires, and only signed with this secret" {
+    let s = sessions()
+    let c = s.start("user:42|admin=no", 1000)?
+    assert c.starts_with("__Host-session=")
+    assert c.contains("; Path=/") && c.contains("; Max-Age=604800") && c.contains("; SameSite=Lax")
+    assert c.contains("; Secure") && c.contains("; HttpOnly")
+    let p = pair(c)
+    assert me("Cookie: ${p}", 1000) == "user:42|admin=no"
+    assert me("Cookie: theme=dark; ${p}", 2000) == "user:42|admin=no"
+    // Past its time.
+    assert me("Cookie: ${p}", 1000 + 604800) == "-"
+    // No cookie, another name, a damaged one, one signed with another secret.
+    assert me("", 1000) == "-"
+    assert me("Cookie: session=${p}", 1000) == "-"
+    let damaged = p.clone()
+    damaged.push("0")
+    assert me("Cookie: ${damaged}", 1000) == "-"
+    let other: Vec<u8> = []
+    for _ in 0u64..32 { other.push(9) }
+    let o = web.Sessions.new(other.view_of())?
+    assert me("Cookie: ${pair(o.start("user:42|admin=no", 1000)?)}", 1000) == "-"
+    // A client that rewrites the time inside fails the signature.
+    let forged = "__Host-session=${http.Cookie.sign(other.view_of(), "99999999999|user:1")}"
+    assert me("Cookie: ${forged}", 1000) == "-"
+    assert s.end().contains("Max-Age=0")
+}
+
+test "weak secrets and oversized data are refused" {
+    let short: Vec<u8> = [1, 2, 3]
+    let r = try web.Sessions.new(short.view_of())
+    assert r is .Err(_)
+    let big = ""
+    for _ in 0u64..(web.MAX_SESSION_BYTES + 1) { big.push("x") }
+    let s = sessions()
+    let r2 = try s.start(big, 0)
+    assert r2 is .Err(_)
+    let fits = try s.start("x", 0)
+    assert fits is .Ok(c) && c.len() < 4096
+}
+
+test "a throttle lets a burst through per key, then answers 429 until the time comes" {
+    let t = web.Throttle.per_minute(2, 2)?
+    assert t.check("ann", 0) is .None
+    assert t.check("ann", 1) is .None
+    let third = t.check("ann", 2)
+    assert third is .Some(r) && r.status == 429 && r.header("retry-after") == .Some("30")
+    // Another key has its own count.
+    assert t.check("bob", 2) is .None
+    // A shared handle counts against the same keys.
+    let other = t.share()
+    assert other.check("ann", 3) is .Some(_)
+    other.release()
+    // Half a minute later one more request fits.
+    assert t.check("ann", 30_000_000_001) is .None
+    t.release()
+}
+
+priv layer Hosts: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if web.precheck(req, web.OriginPolicy { hosts: ["example.com", "www.example.com"] }) is .Some(a) { return a }
+        http.Response.text(200, "ok")
+    }
+}
+
+test "only the hosts listed are answered" {
+    provide { Hosts } {
+        assert http.call(.Get, "/", "Host: example.com").status == 200
+        assert http.call(.Get, "/", "Host: WWW.example.com").status == 200
+        assert http.call(.Get, "/", "Host: evil.example").status == 400
+        assert http.call(.Get, "/", "Host: example.com.evil.example").status == 400
+        assert http.call(.Get, "/").status == 400
+    }
+}
+
+test "redirects stay on this site" {
+    for t in ["/", "/account", "/a?next=/b#c", "/%2F%2Fevil.example"] {
+        assert web.is_local_path(t)
+        assert web.redirect(t).header("location") == .Some(t.clone())
+    }
+    for t in ["//evil.example", "/\\evil.example", "/\\\\evil.example", "https://evil.example", "http:evil.example", "javascript:alert(1)", "evil.example", "", "/a\r\nSet-Cookie: x=1", "/a\tb", "\\\\evil.example"] {
+        assert !web.is_local_path(t)
+        assert web.redirect(t, "/home").header("location") == .Some("/home")
+    }
+    let r = web.redirect("/x")
+    assert r.status == 303
+    assert r.header("x-content-type-options") == .Some("nosniff")
+}
+
+test "hsts adds Strict-Transport-Security" {
+    let r = web.hsts(http.Response.text(200, "x"))
+    assert r.header("strict-transport-security") == .Some("max-age=63072000; includeSubDomains")
+}
