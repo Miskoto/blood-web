@@ -1,0 +1,82 @@
+/// Paths from a URL to a file on disk, and static files, refusing every way out of the folder.
+namespace web
+
+/// The file under `root` that the URL path `rel` names (`/images/1.png`, or `images/1.png`, still
+/// percent-encoded as it came in a request), or `None` when `rel` could name anything else.
+///
+/// Building a path from a URL by hand is how `/images/../../index.php` reads a site's source.
+/// This refuses, rather than tidies up, everything that a CDN, a proxy, a framework or the file
+/// system might read differently:
+/// - `.` and `..` segments, empty segments (`a//b`), and a segment ending in `.` or a space,
+///   which Windows drops (`index.php.` opens `index.php`);
+/// - `\`, `:` (drive letters, NTFS streams such as `a.php::$DATA`), `;` (`..;/` on Tomcat), NUL
+///   and other control bytes, `?` and `#`;
+/// - a malformed escape or one that is not UTF-8 (overlong `%c0%af`), and a `%` left after
+///   decoding once (`%252e%252e%252f`, which a second decode turns into `../`);
+/// - Windows device names (`con`, `nul`, `com1`, `lpt1.txt`, ...).
+pub fn safe_join(root: str, rel: str) -> Option<str> {
+    let segs = safe_segments(rel)?
+    if root.is_empty() || segs.is_empty() { return .None }
+    let out = root.clone()
+    for s in segs {
+        if !out.ends_with("/") && !out.ends_with("\\") { out.push("/") }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+/// The decoded segments of `rel`, refused as `safe_join` describes.
+pub fn safe_segments(rel: str) -> Option<Vec<str>> {
+    let n = rel.len()
+    for i in 0..n {
+        let c = rel.byte(i)
+        if c < 0x20 || c == 0x7F || c == '\\' || c == '?' || c == '#' { return .None }
+    }
+    let start = if n > 0 && rel.byte(0) == '/' { 1u64 } else { 0u64 }
+    if start >= n { return .None }
+    let segs: Vec<str> = []
+    let body = rel[start..n].clone()
+    for raw in body.split("/") {
+        if raw.is_empty() { return .None }
+        let decoded = ""
+        let ok = try std.url.decode_segment(raw, mut decoded)
+        if ok.is_err() || !safe_name(decoded) { return .None }
+        segs.push(decoded)
+    }
+    .Some(segs)
+}
+
+/// Is one decoded segment a plain file or folder name on every system.
+priv fn safe_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 255 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == ':' || c == ';' || c == '%' { return false }
+    }
+    let last = s.byte(s.len() - 1)
+    if last == '.' || last == ' ' { return false }
+    !is_device_name(s)
+}
+
+/// Windows device names, which open a device whatever folder and extension they are given.
+priv fn is_device_name(s: str) -> bool {
+    let dot = s.find(".") ?? s.len()
+    let stem = std.text.ascii_lower_str(s[0..dot].trim())
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$" || stem == "conout$" { return true }
+    if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) {
+        let d = stem.byte(3)
+        return d >= '0' && d <= '9'
+    }
+    false
+}
+
+/// The file under `root` that the URL path `rel` names, as `http.serve_file` serves it (ranges,
+/// `ETag`, `304`, a content type from the extension, symlinks refused), with the `secure`
+/// headers. `rel` goes through `safe_segments` first: anything it refuses is a `404`. Use it with
+/// a catch-all route: `b.add(.Get, "/static/*path", 7)?` then
+/// `web.static_file(req, "public", req.param(0) ?? "")`.
+pub fn static_file(req: http.Request, root: str, rel: str, options: http.FileOptions = http.FileOptions {}) -> http.Response needs { std.sys.Fs } {
+    if safe_segments(rel).is_none() || root.is_empty() { return problem(404, "not found") }
+    let path = if rel.starts_with("/") { rel.clone() } else { "/${rel}" }
+    secure(http.serve_file(std.path.OsPath.from_str(root), path, req, options))
+}

@@ -23,7 +23,7 @@ Package {
     name: "app"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
-        Dep { name: "web", source: .Git { url: "https://github.com/Miskoto/blood-web.git", tag: "v0.1.0", path: "web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web", source: .Git { url: "https://github.com/Miskoto/blood-web.git", tag: "v0.1.1", path: "web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jsonschema", source: .Git { url: "https://github.com/Miskoto/blood-jsonschema.git", tag: "v0.1.0", path: "jsonschema" }, caps: [] }
     ]
@@ -89,6 +89,8 @@ Content-Type: application/problem+json
 | `Views.new(files: [(name, source)]) -> Views` | Compiles every template at start-up. Each can include the others as partials: `{{>header}}`. |
 | `views.page(name, data, status = 200) -> http.Response` | An HTML page with the `secure` headers. |
 | `views.render(name, data) -> str` | The HTML alone. |
+| `static_file(req, root, rel, options = http.FileOptions {}) -> http.Response` | A file under `root` for a catch-all route (`/static/*path`), through `http.serve_file`: ranges, `ETag`, `304`, symlinks refused. Anything `safe_segments` refuses is a `404`. |
+| `safe_join(root, rel) -> Option<str>` | The path under `root` that a URL path names, or `None`. The only way to build a file path from a URL by hand. |
 | `precheck(req, policy = OriginPolicy {}) -> Option<http.Response>` | `404`/`405` for an unmatched request, then the cross-origin check. |
 | `cross_origin_refusal(req, policy) -> Option<http.Response>` | The cross-origin check alone. |
 | `secure(response) -> http.Response` | Adds the security headers the response does not set itself. |
@@ -124,6 +126,15 @@ Content-Type: application/problem+json
   - `X-Frame-Options: DENY`;
   - `Referrer-Policy: strict-origin-when-cross-origin`;
   - `Cross-Origin-Opener-Policy: same-origin`.
+- **A URL cannot reach a file outside its folder.** `/images/../../index.php` is the classic: a CDN or a framework tidies the path, and the app hands out its own source. `safe_join` and `static_file` refuse such a path rather than tidy it, the way Go's `filepath.IsLocal` and Werkzeug's `safe_join` do. A path is cut into segments, decoded once, and each one has to be a plain name. Refused:
+  - `.`, `..` and empty segments;
+  - `\`, `:` (drives, NTFS streams such as `a.php::$DATA`) and `;` (`..;/` on Tomcat);
+  - control bytes and NUL;
+  - escapes that are malformed or not UTF-8 (overlong `%c0%af`), and a `%` left after one decode (`%252e%252e%252f`);
+  - a trailing `.` or space, which Windows drops;
+  - Windows device names.
+
+  The tests try 64 known ways out, and a fuzz test builds random ones. Blood's router already refuses `..` and `%2F` in a request path. It hands parameters on still encoded, though, so decoding one twice by hand would bring `../` back. What is not covered yet: a symlink inside the folder swapped while a request is being served. Closing that needs `open_at` in Blood's `std`, as Go 1.24's `os.Root` has; `http.serve_file` documents the same limit.
 - **Pages are escaped.** `{{x}}` is safe in text and in attributes quoted either way. Every render has limits on output size and work, so neither a template nor request data can make one run for ever.
 - **A schema rules the body.** The validator never fetches anything, runs every pattern in linear time and fails closed at its depth and step limits. It compares numbers exactly.
 - **Uploads have limits:** 10 MiB a file and 32 MiB a body by default. The server's own body limit applies first. Ambiguous bodies are refused, and so are file names that disagree.
@@ -133,7 +144,7 @@ Content-Type: application/problem+json
 
 ```sh
 blood pkg lock
-blood test web         # 11 end-to-end tests through http.call, no socket; native (needs LLVM on PATH)
+blood test web         # 15 tests, end to end through http.call, no socket; native (needs LLVM on PATH)
 blood test example     # the example site
 ```
 

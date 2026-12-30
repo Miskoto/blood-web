@@ -1,0 +1,107 @@
+/// `safe_join` against the known ways out of a folder, and `static_file` end to end.
+namespace web.files
+
+priv fn attacks() -> Vec<str> {
+    [
+        // Plain and encoded dot segments, the CDN bug among them.
+        "/images/../../index.php", "../index.php", "..", ".", "/./a", "a/./b", "a/..",
+        "%2e%2e/index.php", "%2E%2E/index.php", ".%2e/x", "%2e./x", "a/%2e%2e/%2e%2e/x",
+        "..%2findex.php", "..%2Findex.php", "a%2f..%2f..%2fx", "%2fetc%2fpasswd",
+        // Double encoding: a second decode would make `../`.
+        "%252e%252e%252findex.php", "%252e%252e/x", "a%25",
+        // Overlong UTF-8 and other bytes that are not UTF-8.
+        "%c0%ae%c0%ae/x", "..%c0%afx", "%ff",
+        // Backslashes, drives, UNC, streams.
+        "..\\index.php", "..%5cindex.php", "a%5C..%5Cx", "C:/Windows/win.ini", "C:%5cx", "c:x",
+        "\\\\server\\share", "index.php::$$DATA", "index.php%3A%3A$$DATA",
+        // Absolute and empty pieces.
+        "//etc/passwd", "/", "", "a//b", "a/", "/a/",
+        // Trailing dots and spaces that Windows drops.
+        "index.php.", "index.php%2e", "index.php ", "index.php%20", "....", "...",
+        // NUL, control bytes, query and fragment.
+        "a%00.png", "1.png%00.jpg", "a%0a", "a%7f", "a?b", "a#b",
+        // Tomcat path parameters.
+        "..;/x", "a/..;/b", "a;jsessionid=1",
+        // Windows devices.
+        "con", "CON", "nul.txt", "aux.png", "com1", "LPT9.log", "a/prn/b", "conin$$",
+        // Malformed escapes.
+        "%", "%2", "%zz", "a%2",
+    ]
+}
+
+test "every known way out of the folder is refused" {
+    let all = attacks()
+    assert all.len() == 64
+    for a in all {
+        let p = web.safe_join("/srv/public", a)
+        if p is .Some(through) { dbg("let through: ${a} -> ${through}") }
+        assert p.is_none()
+    }
+}
+
+test "plain paths are joined under the root, decoded once" {
+    assert web.safe_join("/srv/public", "/images/1.png") == .Some("/srv/public/images/1.png")
+    assert web.safe_join("/srv/public/", "images/1.png") == .Some("/srv/public/images/1.png")
+    assert web.safe_join("public", "a%20b/%D1%84.txt") == .Some("public/a b/ф.txt")
+    assert web.safe_join("public", ".htaccess-not-hidden") == .Some("public/.htaccess-not-hidden")
+    assert web.safe_join("public", "v1.2/app.min.js") == .Some("public/v1.2/app.min.js")
+    assert web.safe_join("public", "console.log") == .Some("public/console.log")
+    assert web.safe_join("public", "com10") == .Some("public/com10")
+    assert web.safe_join("", "a") == .None
+}
+
+/// Pieces random paths are built from.
+priv fn pieces() -> Vec<str> {
+    ["/", ".", "..", "%2e", "%2E", "%2f", "%5c", "%25", "%00", "%c0%af", "\\", ":", ";", " ", "a", "b.png", "con", "%", "%2", "é", "%D1%84"]
+}
+
+test "no path, however built, gets a way out" (seed: u64, mut t: std.Tape) {
+    let all = pieces()
+    let rel = ""
+    for _ in 0u64..t.pick(10) { rel.push(all[t.pick(all.len())]) }
+    let joined = web.safe_join("/root", rel)
+    // A refusal is refused the same way by both entry points.
+    assert joined.is_some() == web.safe_segments(rel).is_some()
+    if joined is .Some(p) {
+        assert p.starts_with("/root/")
+        let tail = p["/root/".len()..p.len()].clone()
+        for seg in tail.split("/") {
+            assert !seg.is_empty() && seg != "." && seg != ".."
+            assert !seg.contains("\\") && !seg.contains(":") && !seg.contains("%") && !seg.contains("\u{0}")
+            assert !seg.ends_with(".") && !seg.ends_with(" ")
+        }
+    }
+}
+
+priv layer Files: http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/static/*path", 0)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if web.precheck(req) is .Some(answer) { return answer }
+        web.static_file(req, "/site/public", req.param(0) ?? "")
+    }
+}
+
+priv fn body_of(r: http.Response) -> str {
+    std.bytes.to_str(r.body.as_bytes()) ?? ""
+}
+
+test "static_file serves what is inside the folder and nothing outside it" {
+    provide { std.sys.MemFs, Files } {
+        std.sys.Fs.create_dir("/site")?
+        std.sys.Fs.create_dir("/site/public")?
+        std.sys.Fs.create_dir("/site/public/images")?
+        std.sys.Fs.write_atomic("/site/public/images/1.png", std.bytes.of_str("PNG"))?
+        std.sys.Fs.write_atomic("/site/index.php", std.bytes.of_str("<?php $$secret = 1;"))?
+        let ok = http.call(.Get, "/static/images/1.png")
+        assert ok.status == 200
+        assert body_of(ok) == "PNG"
+        assert ok.header("x-content-type-options") == .Some("nosniff")
+        for a in ["/static/images/../../index.php", "/static/images/%2e%2e/%2e%2e/index.php", "/static/..%2findex.php", "/static/%252e%252e%252findex.php", "/static/images/..%5c..%5cindex.php", "/static/images/1.png%00", "/static/index.php", "/static/images/1.png."] {
+            let r = http.call(.Get, a)
+            assert r.status != 200
+            assert !body_of(r).contains("secret")
+        }
+    }
+}
